@@ -48,6 +48,11 @@ fn truncate(s: &str, n: usize) -> String {
     format!("{cut}…")
 }
 
+/// Appended when the top hit explains less than half of the query: the agent should
+/// retry with other words rather than settle for a near-miss.
+const WEAK_HINT: &str = "weak match: the top result covers less than half of the query's words — if this \
+is not the answer, search again with other words (a synonym, the category, or the tool/service name).";
+
 /// Render hits for an agent. With `query`, snippets come from `Index::snippet`
 /// (query-focused lines); `full` returns whole sections.
 pub fn format_hits_n(idx: &Index, hits: &[Hit], full: bool, snip: usize, query: Option<&str>) -> String {
@@ -69,6 +74,12 @@ pub fn format_hits_n(idx: &Index, hits: &[Hit], full: bool, snip: usize, query: 
         };
         out.push_str(&body);
         out.push_str("\n\n");
+    }
+    if let Some(q) = query
+        && idx.weak_match(q, hits)
+    {
+        out.push('\n');
+        out.push_str(WEAK_HINT);
     }
     out.trim_end().to_string()
 }
@@ -98,8 +109,10 @@ impl Server {
             s.push_str(
                 " When you learn something durable (a fix that worked and why, a gotcha, a decision, a changed \
                  host/port/service, a preference or correction), call `remember` with ONE self-contained fact, \
-                 reusing an existing topic name from search results when one fits. Never store secrets \
-                 (passwords, tokens, keys) — record where they live instead.",
+                 reusing an existing topic name from search results when one fits. Always pass `keywords`: 3-8 \
+                 search aliases for that note — its category, synonyms, symptoms, and the words someone would \
+                 ask with (\"ci cache, build cache, pipeline cache\" for a note about the CI cache), since the \
+                 question rarely uses the note's own wording. Never store secrets (passwords, tokens, keys) — record where they live instead.",
             );
         }
         s
@@ -109,7 +122,7 @@ impl Server {
         let mut tools = vec![
             json!({
                 "name": "search",
-                "description": "Search the memory notes. Returns the best-matching notes as `[id] project/file › heading` plus the lines that match your query (up to 1200 chars each). Use key nouns: service, host, port, error text. Exact identifiers (IPs, hostnames) work too.",
+                "description": "Search the memory notes. Returns the best-matching notes as `[id] project/file › heading` plus the lines that match your query (up to 1200 chars each). Use key nouns: service, host, port, error text. Exact identifiers (IPs, hostnames) work too. A trailing `weak match:` line means the results explain little of your query: do not settle for them, search again with different words.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -144,14 +157,15 @@ impl Server {
         if self.cfg.write_dir.is_some() {
             tools.push(json!({
                 "name": "remember",
-                "description": "Save ONE durable fact to shared memory (visible to all agents). Appends a dated bullet to the topic's note, creating it if new. Refuses anything that looks like a credential.",
+                "description": "Save ONE durable fact to shared memory (visible to all agents). Appends a dated bullet to the topic's note, creating it if new. Refuses anything that looks like a credential. Pass `keywords`: 3-8 search aliases (category, synonyms, symptoms, the words someone would ask with) — they are what makes the note findable when the question uses different vocabulary than the note.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "topic": {"type": "string", "description": "Note name, e.g. `release-checklist`. Reuse an existing one from search when it fits."},
                         "fact": {"type": "string", "description": "Self-contained fact with context (host, path, date, why)."},
                         "description": {"type": "string", "description": "One-line summary; used only when the topic is new."},
-                        "type": {"type": "string", "enum": ["user", "feedback", "project", "reference"], "description": "Default `project`."}
+                        "type": {"type": "string", "enum": ["user", "feedback", "project", "reference"], "description": "Default `project`."},
+                        "keywords": {"type": "string", "description": "3-8 comma-separated search aliases for this note: category words, synonyms, symptoms, and how someone would phrase the question without using your wording (e.g. `ci cache, build cache, pipeline cache` for a note about the CI cache). Merged into the note's frontmatter and indexed with every section."}
                     },
                     "required": ["topic", "fact"]
                 }
@@ -216,6 +230,7 @@ impl Server {
                     s("fact").ok_or("`fact` is required")?,
                     s("description"),
                     s("type"),
+                    s("keywords"),
                 )?;
                 // Make the new fact searchable immediately.
                 self.index.refresh().map_err(|e| e.to_string())?;
@@ -531,13 +546,23 @@ fn main() {
         model_arg.as_deref().map(config::expand).or(cfg.model.clone())
     };
     let emb = model.map(|dir| Arc::new(embed::Embedder::load(&dir).unwrap_or_else(|e| die(format!("model: {e}")))));
+    let transcripts_on = (cfg.transcripts || with_transcripts) && !no_transcripts;
+    // A history search needs the transcripts read anyway, so start reading them before the
+    // notes index is built (below) instead of after it. `serve` builds it on first use.
+    let mut hist = transcripts_on.then(transcripts::Transcripts::default);
+    let reading = if matches!(source, Source::History | Source::All) {
+        hist.as_mut().map(|h| h.begin(&config::claude_project_dirs()))
+    } else {
+        None
+    };
     let mut index = Index::with_model(cfg.dirs.clone(), cfg.exclude.clone(), tune, emb)
         .unwrap_or_else(|e| die(format!("index failed: {e}")));
     index.watch_claude = cfg.watch_claude;
-    if (cfg.transcripts || with_transcripts) && !no_transcripts {
-        index.hist = Some(transcripts::Transcripts::default());
-    }
     let built = t0.elapsed();
+    if let (Some(h), Some(p)) = (hist.as_mut(), reading) {
+        h.finish(p);
+    }
+    index.hist = hist;
     let mut srv = Server { index, cfg };
     match cmd.as_str() {
         "serve" => {
@@ -574,14 +599,28 @@ fn main() {
         }
         "remember" => {
             let (Some(topic), Some(fact)) = (args.get(1), args.get(2)) else {
-                die("usage: memdex remember TOPIC FACT");
+                die("usage: memdex remember TOPIC FACT [--keywords a,b,c] [--type user|feedback|project|reference]");
+            };
+            let flag = |name: &str| {
+                args.iter()
+                    .position(|a| a == name)
+                    .and_then(|i| args.get(i + 1))
+                    .map(String::as_str)
             };
             let vault = srv
                 .cfg
                 .write_dir
                 .clone()
                 .unwrap_or_else(|| die("read-only: no write dir"));
-            match remember::remember(&vault, &srv.cfg.agent, topic, fact, None, None) {
+            match remember::remember(
+                &vault,
+                &srv.cfg.agent,
+                topic,
+                fact,
+                None,
+                flag("--type"),
+                flag("--keywords"),
+            ) {
                 Ok(m) => println!("{m}"),
                 Err(e) => die(e),
             }

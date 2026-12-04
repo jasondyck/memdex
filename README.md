@@ -2,8 +2,8 @@
 
 Fast, lightweight shared memory for AI agents: full-text search over markdown memory
 notes, plus a shared vault any agent can write to — served over MCP (stdio or HTTP).
-No daemon needed, no LLM, no embeddings, no database file, no C code: pure Rust with one
-dependency (`serde_json`). Optional static embeddings with no extra crates.
+No daemon needed, no LLM, no embeddings, no database file, no C code: pure Rust with two
+dependencies (`serde_json`, `memchr`). Optional static embeddings with no extra crates.
 
 ## What it indexes
 - Every Claude Code memory dir (`~/.claude/projects/*/memory/*.md`) — read-only.
@@ -29,10 +29,18 @@ note per result list. Snippets are query-focused: the lines with the most query 
 | `search {query, limit?, project?, full?, source?}` | top 3 notes as `[id] project/file › heading` + the lines matching the query (≤1200 chars each) |
 | `read {id}` / `read {file, section?, project?}` | one section, a note, or just the parts mentioning `section` |
 | `stats {}` | what is indexed: notes per project, transcript files on disk vs read, exchanges, version |
-| `remember {topic, fact, description?, type?}` | append a dated, agent-tagged bullet to `~/memory/<topic>.md` (only when the agent has a write dir) |
+| `remember {topic, fact, keywords?, description?, type?}` | append a dated, agent-tagged bullet to `~/memory/<topic>.md` (only when the agent has a write dir); `keywords` are merged into the note's frontmatter |
 
 `remember` refuses credential-looking text (known token prefixes, `password=`/`?token=` values,
 PEM blocks, long mixed-case random strings, "password is …") and facts over 2000 chars.
+
+**Keywords.** A note's frontmatter may carry `keywords: ci cache, build cache, pipeline cache` —
+search aliases (category words, synonyms, symptoms, how someone would ask) indexed with every
+section but never shown in snippets. They close vocabulary gaps when the question doesn't use the
+note's words. `remember` asks agents for 3-8 of them.
+
+**Weak-match hint.** When the top result covers less than half of the query's words (and no exact
+identifier matched), search output ends with a one-line hint to retry with other words.
 
 ## Past conversations (transcripts)
 `search` with `source: "history"` searches Claude Code's session transcripts; `"all"` merges them
@@ -41,9 +49,9 @@ your prompts and Claude's text replies, about 3% of a transcript; tool calls, to
 sidechains and injected system text are skipped. Each prompt plus its replies is one section,
 labelled `project/session-<id> › date · prompt`.
 
-- Built on the first history search (≈0.6 s for ~560 MB of transcripts here), then incremental:
+- Built on the first history search (≈0.1 s for ~560 MB of transcripts here, three scanner threads), then incremental:
   files are append-only, so only new lines are read and only the still-open exchange is re-indexed.
-  ~12 MB extra RSS for ~300 sessions; queries ~1–2 ms.
+  ~18 MB extra RSS for ~300 sessions; queries ~1–2 ms.
 - On by default only without `--config` (Claude itself); other agents need the `transcripts`
   directive, because transcripts contain everything, including work sessions. `--no-transcripts`
   turns it off.
@@ -77,7 +85,7 @@ memdex stats [--json]          # also --stats / --about
 memdex bench bench/example/cases.tsv --dir bench/example/notes
 ```
 
-## Benchmarks (8-core desktop, 2026-11)
+## Benchmarks (8-core desktop, 2026-12)
 Measured on a private corpus of ~80 real agent-memory notes. The question sets are not
 published; `bench/example/` has a
 small fictional set in the same format (`query<TAB>expected-note[,alt]<TAB>answer substring`).
@@ -99,19 +107,29 @@ Final, on the untouched 43 questions:
 | | top-1 | top-3 | MRR | **ans** | output |
 |---|---|---|---|---|---|
 | v0.2 defaults (6 × 500 chars, section chunks) | 74% | 91% | 0.80 | 60% | 2.8k chars |
-| **current** (3 × 1200 focused, note chunks, ctx column) | 70% | 91% | 0.80 | **81%** | 2.8k chars |
+| v0.6 (3 × 1200 focused, note chunks, ctx column) | 72% | 91% | 0.81 | 81% | 2.8k chars |
+| **v0.7** + `keywords:` on each note | **77%** | **93%** | **0.85** | **84%** | 2.8k chars |
 | grep baseline | 40% | 58% | 0.51 | – | – |
 
 Remaining misses are vocabulary gaps (e.g. "make the build faster" vs a note that only says
-"CI cache"). Closing them needs synonyms or static embeddings.
+"CI cache"). Keywords (0.7) close some of them: written from each note's text alone, they
+lifted top-1 on the tuning sets from 86% to 90% (mean of four sets), with exact-identifier queries
+(IPs, hosts, ports; 216 questions) unchanged at 94% top-1 / 100% top-3. A further fresh 90-question
+set was already at 92% top-1 without them and stayed there (answer delivery 96.7 → 97.8%).
 
 Speed & size (synthetic copies of the notes):
 
-| notes | build at start | query p50 / p95 | RSS |
+| notes | build at start (0.6 → 0.7) | query p50 / p95 (0.6 → 0.7) | RSS (0.7) |
 |---|---|---|---|
-| 83 | 28 ms | 0.22 / 0.32 ms | 6 MB |
-| 830 | 0.23 s | 1.9 / 2.6 ms | 16 MB |
-| 4,150 | 1.1 s | 10.5 / 14.6 ms | 61 MB |
+| 90 | 26 → 13 ms | 0.18 / 0.23 → 0.11 / 0.13 ms | 12 MB |
+| 900 | 249 → 114 ms | 1.73 / 2.03 → 0.36 / 0.47 ms | 16 MB |
+| 4,500 | 1.30 → 0.55 s | 9.7 / 11.9 → 1.2 / 1.7 ms | 63 MB |
+
+History (transcripts) cold build + first query: 468 → 96 ms. 0.7's gains come from an
+allocation-free tokenizer and stemmer, interned terms, dense-array scoring, parallel `stat` on
+refresh, and multi-threaded transcript scanning with `memchr` prefilters; output is
+byte-identical to 0.6 apart from keywords and the hint. `packaging/pgo-build.sh` builds a
+profile-guided binary (~6% faster index builds).
 
 Static binary ~1 MB; `remember` 7 ms including the git commit.
 Run your own: `memdex bench CASES.tsv --dir YOUR/MEMORY/DIR`

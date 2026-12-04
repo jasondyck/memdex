@@ -8,6 +8,7 @@ use crate::embed::{Embedder, dot};
 use crate::fts::{Fts, Phrase};
 use crate::transcripts::{ID_BASE, Transcripts};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +44,9 @@ pub struct Tuning {
     pub pass: usize,
     /// Snippet line choice also uses embedding similarity (ties after word matches).
     pub sfocus: bool,
+    /// Append the "weak match" hint when fewer than half of the query's words appear in
+    /// the top result (see `Index::match_evidence`).
+    pub hint: bool,
 }
 
 impl Default for Tuning {
@@ -64,6 +68,7 @@ impl Default for Tuning {
             rrf: 60.0,
             pass: 400,
             sfocus: false,
+            hint: true,
         }
     }
 }
@@ -91,6 +96,7 @@ impl Tuning {
                 ("rrf", 1) => t.rrf = nums[0],
                 ("pass", 1) => t.pass = nums[0] as usize,
                 ("sfocus", 1) => t.sfocus = b,
+                ("hint", 1) => t.hint = b,
                 _ => return Err(format!("bad tune `{kv}`")),
             }
         }
@@ -100,7 +106,8 @@ impl Tuning {
 
 pub struct Chunk {
     pub heading: String,
-    /// Note-level context (name + description), searchable but not displayed.
+    /// Note-level context (name, description and the note's `keywords:` aliases), searchable
+    /// but never displayed.
     pub ctx: String,
     pub body: String,
 }
@@ -134,13 +141,24 @@ pub struct Hit {
 
 pub type Result<T, E = String> = std::result::Result<T, E>;
 
+/// A note in the index: where it is, the directory-listing entry it came from, and
+/// the mtime it was indexed at. Kept in directory order, so a refresh can diff it
+/// against a fresh listing position by position (no path building, no hashing).
+struct Note {
+    path: PathBuf,
+    name: OsString,
+    dir: usize,
+    mtime: SystemTime,
+}
+
 pub struct Index {
     fts: Fts,
     /// (directory, label) pairs; the label is what results show as `project`.
     dirs: Vec<(PathBuf, String)>,
     /// Note names (`stem`) or `label/stem` this index must never expose.
     exclude: Vec<String>,
-    seen: HashMap<PathBuf, SystemTime>,
+    /// Every indexed note, in directory-listing order.
+    paths: Vec<Note>,
     pub tune: Tuning,
     emb: Option<Arc<Embedder>>,
     /// Pick up newly created ~/.claude/projects/*/memory dirs on every refresh.
@@ -172,7 +190,7 @@ impl Index {
             fts: Fts::default(),
             dirs,
             exclude,
-            seen: HashMap::new(),
+            paths: Vec::new(),
             tune,
             emb,
             vecs: HashMap::new(),
@@ -200,30 +218,29 @@ impl Index {
             .any(|e| e == stem || *e == format!("{label}/{stem}"))
     }
 
-    /// Every visible `*.md` note in the configured directories (non-recursive), and
-    /// how many were hidden by `exclude`.
-    fn files(&self) -> (Vec<(PathBuf, SystemTime)>, usize) {
-        let mut out = Vec::new();
+    /// Every visible `*.md` note name in the configured directories (non-recursive),
+    /// as `(directory index, file name)`, and how many were hidden by `exclude`.
+    fn listings(&self) -> (Vec<(usize, OsString)>, usize) {
+        let mut out = Vec::with_capacity(self.paths.len());
         let mut hidden = 0;
-        for (dir, label) in &self.dirs {
+        for (di, (dir, label)) in self.dirs.iter().enumerate() {
             let Ok(rd) = fs::read_dir(dir) else { continue };
             for e in rd.flatten() {
-                let p = e.path();
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let name = e.file_name();
+                let bytes = name.as_encoded_bytes();
                 // MEMORY.md is the index Claude Code already loads into every session.
-                if !name.ends_with(".md") || name == "MEMORY.md" || name == "README.md" || name.starts_with('.') {
+                if !bytes.ends_with(b".md")
+                    || name == "MEMORY.md"
+                    || name == "README.md"
+                    || bytes.first() == Some(&b'.')
+                {
                     continue;
                 }
-                if self.excluded(label, &stem(&p)) {
+                if !self.exclude.is_empty() && self.excluded(label, &stem(Path::new(&name))) {
                     hidden += 1;
                     continue;
                 }
-                if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
-                    out.push((p, m));
-                }
+                out.push((di, name));
             }
         }
         (out, hidden)
@@ -238,64 +255,108 @@ impl Index {
                 }
             }
         }
-        let (list, hidden) = self.files();
+        // Every query must list the note directories and stat every note. Those two
+        // passes are independent, so for a corpus big enough to stat in parallel, run
+        // the stats while the listing is read: the slower one sets the cost instead of
+        // both adding up.
+        let (names, hidden, mtimes) = if threads_for(self.paths.len()) > 1 {
+            std::thread::scope(|s| {
+                let stats = s.spawn(|| stat_known(&self.paths));
+                let (names, hidden) = self.listings();
+                (names, hidden, stats.join().unwrap_or_default())
+            })
+        } else {
+            let (names, hidden) = self.listings();
+            (names, hidden, stat_known(&self.paths))
+        };
         self.hidden = hidden;
-        let current: HashMap<PathBuf, SystemTime> = list.into_iter().collect();
         let mut changed = 0;
-        let removed: Vec<PathBuf> = self
-            .seen
-            .keys()
-            .filter(|p| !current.contains_key(*p))
-            .cloned()
-            .collect();
-        let labels: HashMap<PathBuf, String> = current.keys().map(|p| (p.clone(), self.label_of(p))).collect();
-        for p in &removed {
-            self.fts.remove_path(&p.to_string_lossy());
-            self.vecs.remove(p);
-            changed += 1;
-        }
-        for (p, mtime) in &current {
-            if self.seen.get(p) == Some(mtime) {
-                continue;
+        // The usual case: the same notes in the same directory order as last time. The
+        // listing entry each note came from is kept alongside it, so this check is a
+        // name comparison per note, and the paths already held can be re-stat-ed as
+        // they are instead of being rebuilt.
+        let aligned = names.len() == self.paths.len()
+            && names
+                .iter()
+                .zip(&self.paths)
+                .all(|((dir, name), note)| *dir == note.dir && name == &note.name);
+        if aligned && mtimes.iter().all(Option::is_some) {
+            let touched: Vec<(usize, SystemTime)> = (0..mtimes.len())
+                .filter_map(|i| mtimes[i].filter(|m| *m != self.paths[i].mtime).map(|m| (i, m)))
+                .collect();
+            for (i, mtime) in touched {
+                self.paths[i].mtime = mtime;
+                changed += 1;
+                self.reindex_at(i);
             }
-            self.fts.remove_path(&p.to_string_lossy());
-            if let Ok(text) = fs::read_to_string(p).map(|t| normalize_newlines(&t)) {
-                let file = stem(p);
-                let project = &labels[p];
-                let path = p.to_string_lossy();
-                let mut pv = Vec::new();
-                for c in chunk_markdown_with(&text, &self.tune) {
-                    let id = self.fts.insert(&path, project, &file, &c.heading, &c.ctx, &c.body);
-                    if let Some(e) = &self.emb {
-                        for t in passages(&file, &c, self.tune.pass) {
-                            if let Some(v) = e.embed(&t) {
-                                pv.push((id, v));
-                            }
-                        }
-                    }
+        } else {
+            // Notes were added, removed or reordered: build the paths and look the
+            // old list up by path.
+            let list = stat_all(&self.dirs, &names);
+            let mut old: HashMap<PathBuf, SystemTime> = std::mem::take(&mut self.paths)
+                .into_iter()
+                .map(|n| (n.path, n.mtime))
+                .collect();
+            for ((dir, name), (path, mtime)) in names.into_iter().zip(list) {
+                let Some(mtime) = mtime else { continue };
+                if old.remove(&path) != Some(mtime) {
+                    changed += 1;
+                    self.reindex(&path);
                 }
-                self.vecs.insert(p.clone(), pv);
-            } else {
-                self.vecs.remove(p);
+                self.paths.push(Note { path, name, dir, mtime });
             }
-            changed += 1;
+            for (path, _) in old {
+                self.fts.remove_path(&path.to_string_lossy());
+                self.vecs.remove(&path);
+                changed += 1;
+            }
         }
-        for p in removed {
-            self.seen.remove(&p);
-        }
-        self.seen.extend(current);
+        // Terms interned above are only in prefix order after a commit.
+        self.fts.commit();
         Ok(changed)
     }
 
+    /// Re-index the note at `paths[i]`: its path is moved out so `reindex` can take
+    /// `&mut self` (nothing else looks at it meanwhile).
+    fn reindex_at(&mut self, i: usize) {
+        let path = std::mem::take(&mut self.paths[i].path);
+        self.reindex(&path);
+        self.paths[i].path = path;
+    }
+
+    /// (Re-)index one note file: drop its old sections, then add the current ones.
+    fn reindex(&mut self, p: &Path) {
+        self.fts.remove_path(&p.to_string_lossy());
+        if let Ok(text) = fs::read_to_string(p).map(|t| normalize_newlines(&t)) {
+            let file = stem(p);
+            let project = self.label_of(p);
+            let path = p.to_string_lossy();
+            let mut pv = Vec::new();
+            for c in chunk_markdown_with(&text, &self.tune) {
+                let id = self.fts.insert(&path, &project, &file, &c.heading, &c.ctx, &c.body);
+                if let Some(e) = &self.emb {
+                    for t in passages(&file, &c, self.tune.pass) {
+                        if let Some(v) = e.embed(&t) {
+                            pv.push((id, v));
+                        }
+                    }
+                }
+            }
+            self.vecs.insert(p.to_path_buf(), pv);
+        } else {
+            self.vecs.remove(p);
+        }
+    }
+
     pub fn file_count(&self) -> usize {
-        self.seen.len()
+        self.paths.len()
     }
 
     /// Notes per label (project), most first.
     pub fn notes_by_label(&self) -> Vec<(String, usize)> {
         let mut m: HashMap<String, usize> = HashMap::new();
-        for p in self.seen.keys() {
-            *m.entry(self.label_of(p)).or_default() += 1;
+        for n in &self.paths {
+            *m.entry(self.label_of(&n.path)).or_default() += 1;
         }
         let mut v: Vec<(String, usize)> = m.into_iter().collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -382,10 +443,8 @@ impl Index {
         hist.refresh(&crate::config::claude_project_dirs());
         let phrases = query_phrases(query, self.tune.prefix, self.tune.stop);
         let ((wf, wh, wb), wc) = (self.tune.w, self.tune.wc);
-        let idents: Vec<String> = substring_terms(query)
-            .into_iter()
-            .filter(|t| is_identifier(t))
-            .collect();
+        let terms = substring_terms(query);
+        let idents: Vec<String> = terms.iter().filter(|t| is_identifier(t)).cloned().collect();
         let mut ids = if self.tune.ident && !idents.is_empty() {
             hist.substring(&idents, project, POOL)
         } else {
@@ -396,8 +455,10 @@ impl Index {
                 ids.push(id);
             }
         }
-        if ids.len() < limit {
-            for id in hist.substring(&substring_terms(query), project, POOL) {
+        // Substrings are a full scan per term; when every term was already an
+        // identifier the ranking above covered them all.
+        if ids.len() < limit && (idents.len() != terms.len() || !self.tune.ident) {
+            for id in hist.substring(&terms, project, POOL) {
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -410,31 +471,7 @@ impl Index {
     fn note_ids(&mut self, query: &str, limit: usize, project: Option<&str>) -> Result<Vec<i64>> {
         const POOL: usize = 40;
         self.refresh()?;
-        let phrases = query_phrases(query, self.tune.prefix, self.tune.stop);
-        let ((wf, wh, wb), wc) = (self.tune.w, self.tune.wc);
-        // Identifiers (IPs, hostnames, paths, ports) first, matched exactly: the word
-        // index splits `192.0.2.10` into common tokens like `10` that match everywhere.
-        let idents: Vec<String> = substring_terms(query)
-            .into_iter()
-            .filter(|t| is_identifier(t))
-            .collect();
-        let mut bm: Vec<i64> = if self.tune.ident && !idents.is_empty() {
-            self.fts.substring(&idents, project, POOL)
-        } else {
-            Vec::new()
-        };
-        for id in self.fts.search(&phrases, [wf, wh, wc, wb], project, POOL) {
-            if !bm.contains(&id) {
-                bm.push(id);
-            }
-        }
-        if bm.len() < limit {
-            for id in self.fts.substring(&substring_terms(query), project, POOL) {
-                if !bm.contains(&id) {
-                    bm.push(id);
-                }
-            }
-        }
+        let bm = self.bm_ids(query, limit, project);
         let ranked = match self.semantic(query, project, POOL) {
             Some(sem) => {
                 // Reciprocal-rank fusion: robust to the two scores' different scales.
@@ -453,6 +490,73 @@ impl Index {
             None => bm,
         };
         Ok(ranked)
+    }
+
+    /// The pooled section ranking before fusion: identifier matches, then BM25, then
+    /// (when that leaves too few) the substring scan.
+    fn bm_ids(&mut self, query: &str, limit: usize, project: Option<&str>) -> Vec<i64> {
+        const POOL: usize = 40;
+        let phrases = query_phrases(query, self.tune.prefix, self.tune.stop);
+        let ((wf, wh, wb), wc) = (self.tune.w, self.tune.wc);
+        // Identifiers (IPs, hostnames, paths, ports) first, matched exactly: the word
+        // index splits `192.0.2.10` into common tokens like `10` that match everywhere.
+        let terms = substring_terms(query);
+        let idents: Vec<String> = terms.iter().filter(|t| is_identifier(t)).cloned().collect();
+        let mut bm: Vec<i64> = if self.tune.ident && !idents.is_empty() {
+            self.fts.substring(&idents, project, POOL)
+        } else {
+            Vec::new()
+        };
+        for id in self.fts.search(&phrases, [wf, wh, wc, wb], project, POOL) {
+            if !bm.contains(&id) {
+                bm.push(id);
+            }
+        }
+        // Substrings are a full scan per term; when every term was already an
+        // identifier the ranking above covered them all.
+        if bm.len() < limit && (idents.len() != terms.len() || !self.tune.ident) {
+            for id in self.fts.substring(&terms, project, POOL) {
+                if !bm.contains(&id) {
+                    bm.push(id);
+                }
+            }
+        }
+        bm
+    }
+
+    /// Whether the results are a weak match for the query: fewer than half of the query's
+    /// words appear in the top result, so the agent should retry with other words.
+    ///
+    /// False for an exact identifier lookup (an IP or hostname in the note), even when no
+    /// other word matches: that is strong evidence. Measured on the private sets this
+    /// fires on 61% of the top-3 misses and 4.3% of the hits.
+    pub fn weak_match(&self, query: &str, hits: &[Hit]) -> bool {
+        if !self.tune.hint {
+            return false;
+        }
+        self.match_evidence(query, hits)
+            .is_some_and(|(matched, total)| matched * 2 < total)
+    }
+
+    /// How many of the query's words the top hit contains, out of how many the query has;
+    /// `None` when the top hit is an exact identifier lookup (always a strong match) or
+    /// the query has no words worth counting.
+    fn match_evidence(&self, query: &str, hits: &[Hit]) -> Option<(usize, usize)> {
+        let top = hits.first()?;
+        let low = format!("{}\n{}", top.heading, top.body).to_lowercase();
+        let exact_ident = substring_terms(query)
+            .iter()
+            .filter(|t| is_identifier(t))
+            .any(|t| low.contains(&t.to_lowercase()));
+        if exact_ident {
+            return None;
+        }
+        let stems = query_stems(query);
+        if stems.is_empty() {
+            return None;
+        }
+        let matched = stems.iter().filter(|s| low.contains(s.as_str())).count();
+        Some((matched, stems.len()))
     }
 
     /// Sections ranked by their best passage's cosine similarity to the query.
@@ -531,8 +635,9 @@ impl Index {
         }
         let want = name.strip_suffix(".md").unwrap_or(name);
         let mut found: Vec<&PathBuf> = self
-            .seen
-            .keys()
+            .paths
+            .iter()
+            .map(|n| &n.path)
             .filter(|p| stem(p) == want)
             .filter(|p| project.is_none_or(|pr| self.label_of(p).contains(pr)))
             .collect();
@@ -576,6 +681,64 @@ fn normalize_newlines(t: &str) -> String {
     } else {
         t.to_string()
     }
+}
+
+/// mtime of every already-known note path, stat-ed in parallel: the stat pass is the
+/// biggest cost of a query on a large corpus, and it needs no path building.
+fn stat_known(notes: &[Note]) -> Vec<Option<SystemTime>> {
+    let threads = threads_for(notes.len());
+    if threads == 1 {
+        return notes
+            .iter()
+            .map(|n| fs::symlink_metadata(&n.path).and_then(|m| m.modified()).ok())
+            .collect();
+    }
+    let mut out: Vec<Option<SystemTime>> = vec![None; notes.len()];
+    let chunk = notes.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        for (ns, os) in notes.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            s.spawn(move || {
+                for (n, o) in ns.iter().zip(os) {
+                    *o = fs::symlink_metadata(&n.path).and_then(|m| m.modified()).ok();
+                }
+            });
+        }
+    });
+    out
+}
+
+/// `(path, mtime)` for every listed note name, built and stat-ed in parallel: on a
+/// large corpus this fan-out is the biggest cost of a query.
+fn stat_all(dirs: &[(PathBuf, String)], names: &[(usize, OsString)]) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let one = |(di, name): &(usize, OsString)| {
+        let p = dirs[*di].0.join(name);
+        let m = fs::symlink_metadata(&p).and_then(|m| m.modified()).ok();
+        (p, m)
+    };
+    let threads = threads_for(names.len());
+    if threads == 1 {
+        return names.iter().map(one).collect();
+    }
+    let chunk = names.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let workers: Vec<_> = names
+            .chunks(chunk)
+            .map(|c| s.spawn(move || c.iter().map(one).collect::<Vec<_>>()))
+            .collect();
+        workers.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
+}
+
+/// How many threads to spend on `n` independent stats.
+fn threads_for(n: usize) -> usize {
+    const MIN_FILES: usize = 512;
+    const MAX_THREADS: usize = 8;
+    if n < MIN_FILES {
+        return 1;
+    }
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cpus = *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    cpus.clamp(1, MAX_THREADS)
 }
 
 fn stem(p: &Path) -> String {
@@ -732,12 +895,27 @@ pub fn chunk_markdown_with(text: &str, t: &Tuning) -> Vec<Chunk> {
     let (meta, body) = split_frontmatter(text);
     let mut out = Vec::new();
     let mut ctx = String::new();
-    if let Some((name, desc)) = meta {
-        ctx = format!("{name}: {desc}");
+    if !meta.is_empty() {
+        if !meta.name.is_empty() || !meta.description.is_empty() {
+            ctx = format!("{}: {}", meta.name, meta.description);
+        }
+        if !meta.keywords.is_empty() {
+            // Aliases the note itself does not spell out (categories, symptoms, the words
+            // someone would ask with). Hidden, like the name/description context.
+            if !ctx.is_empty() {
+                ctx.push_str(" · ");
+            }
+            ctx.push_str(&meta.keywords);
+        }
         out.push(Chunk {
             heading: "(summary)".into(),
-            ctx: String::new(),
-            body: ctx.clone(),
+            // The summary shows name + description; its aliases are context only.
+            ctx: meta.keywords.clone(),
+            body: if meta.name.is_empty() && meta.description.is_empty() {
+                String::new()
+            } else {
+                format!("{}: {}", meta.name, meta.description)
+            },
         });
     }
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -772,12 +950,27 @@ pub fn chunk_markdown_with(text: &str, t: &Tuning) -> Vec<Chunk> {
     out
 }
 
-fn split_frontmatter(text: &str) -> (Option<(String, String)>, &str) {
+/// The note frontmatter fields memdex uses.
+#[derive(Default, PartialEq, Eq)]
+pub struct Meta {
+    pub name: String,
+    pub description: String,
+    /// `keywords: a, b, c` — search aliases written by the agent that saved the note.
+    pub keywords: String,
+}
+
+impl Meta {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty() && self.description.is_empty() && self.keywords.is_empty()
+    }
+}
+
+fn split_frontmatter(text: &str) -> (Meta, &str) {
     let Some(rest) = text.strip_prefix("---\n") else {
-        return (None, text);
+        return (Meta::default(), text);
     };
     let Some(end) = rest.find("\n---") else {
-        return (None, text);
+        return (Meta::default(), text);
     };
     let fm = &rest[..end];
     let body = rest[end + 4..].trim_start_matches('-').trim_start_matches('\n');
@@ -790,12 +983,14 @@ fn split_frontmatter(text: &str) -> (Option<(String, String)>, &str) {
             })
             .unwrap_or_default()
     };
-    let (name, desc) = (get("name:"), get("description:"));
-    if name.is_empty() && desc.is_empty() {
-        (None, body)
-    } else {
-        (Some((name, desc)), body)
-    }
+    (
+        Meta {
+            name: get("name:"),
+            description: get("description:"),
+            keywords: get("keywords:"),
+        },
+        body,
+    )
 }
 
 /// Split at paragraph breaks or top-level bullets, packing pieces up to `target`.
@@ -920,6 +1115,35 @@ mod tests {
         assert_eq!(c[4].heading, "C");
     }
 
+    /// `keywords:` aliases go into the hidden context of every section (never into the
+    /// displayed body), so a note is findable by words it never uses itself.
+    #[test]
+    fn keywords_become_hidden_context() {
+        let md = "---\nname: build_cache\ndescription: How the CI cache works\nkeywords: pipeline cache, artifact cache, lockfile\n---\n\n- keyed on the lockfile\n";
+        let c = chunk_markdown(md);
+        assert_eq!(c[0].heading, "(summary)");
+        assert_eq!(c[0].body, "build_cache: How the CI cache works");
+        assert_eq!(c[0].ctx, "pipeline cache, artifact cache, lockfile");
+        for chunk in &c[1..] {
+            assert_eq!(
+                chunk.ctx,
+                "build_cache: How the CI cache works · pipeline cache, artifact cache, lockfile"
+            );
+            assert!(!chunk.body.contains("pipeline"), "aliases stay out of the body");
+        }
+
+        // An indexed note is found by an alias that appears nowhere in its text.
+        let mut fts = crate::fts::Fts::default();
+        for chunk in &c {
+            fts.insert("/n/p.md", "lab", "build_cache", &chunk.heading, &chunk.ctx, &chunk.body);
+        }
+        let ph = crate::fts::Phrase {
+            term: crate::porter::stem("pipeline"),
+            prefix: true,
+        };
+        assert_eq!(fts.search(&[ph], [4.0, 3.0, 1.0, 1.0], None, 5).len(), c.len());
+    }
+
     #[test]
     fn hashes_in_code_blocks_are_not_headings() {
         let c = chunk_markdown("# Real\n```\n# comment\n```\n");
@@ -1022,6 +1246,31 @@ mod tests {
         drop(f); // Windows can't delete a directory holding an open file.
         assert!(idx.search("postgres", 5, None).unwrap().is_empty());
         assert_eq!(idx.search("sqlite", 5, None).unwrap().len(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn weak_match_flags_top_hits_that_barely_match_the_query() {
+        let root = std::env::temp_dir().join(format!("memdex-weak-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("grafana.md"),
+            "---\nname: grafana\ndescription: dashboards on 192.0.2.9\n---\n\
+             # Grafana\nThe grafana dashboard listens on 3000.\n",
+        )
+        .unwrap();
+        fs::write(root.join("plex.md"), "# Plex\nDirect play works from the TV.\n").unwrap();
+        let mut idx = Index::new(vec![(root.clone(), "lab".into())], vec![]).unwrap();
+        let weak = |idx: &mut Index, q: &str| {
+            let hits = idx.search(q, 3, None).unwrap();
+            idx.weak_match(q, &hits)
+        };
+        // One of the four words is in the note the query hits: try again with other words.
+        assert!(weak(&mut idx, "why is plex dashboarding missing panels"));
+        // Every word is in the note.
+        assert!(!weak(&mut idx, "grafana dashboard"));
+        // An exact identifier is strong evidence on its own.
+        assert!(!weak(&mut idx, "192.0.2.9"));
         fs::remove_dir_all(&root).unwrap();
     }
 

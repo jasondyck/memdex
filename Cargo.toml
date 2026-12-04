@@ -1,6 +1,6 @@
 [package]
 name = "memdex"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -8,6 +8,7 @@ repository = "https://github.com/jasondyck/memdex"
 description = "Fast, lightweight shared memory for AI agents over MCP"
 
 [dependencies]
+memchr = "2.8"
 serde_json = "1.0.154"
 
 [profile.release]

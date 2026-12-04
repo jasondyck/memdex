@@ -13,6 +13,67 @@ use std::process::Command;
 pub const MAX_FACT: usize = 2000;
 const TYPES: &[&str] = &["user", "feedback", "project", "reference"];
 
+/// Normalize a comma-separated keyword list: trimmed, deduped (case-insensitively), capped
+/// at 12 words of 40 characters. `None` when nothing usable is left.
+pub fn keywords_line(raw: &str) -> Option<String> {
+    const MAX: usize = 12;
+    const MAX_LEN: usize = 40;
+    let mut out: Vec<String> = Vec::new();
+    for k in raw.split(',') {
+        let k = k.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut k: String = k.chars().take(MAX_LEN).collect();
+        k = k.trim_matches(|c: char| c == '.' || c == ';' || c == '"').to_string();
+        if k.is_empty() || out.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+            continue;
+        }
+        out.push(k);
+        if out.len() == MAX {
+            break;
+        }
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
+/// Merge `new` keywords into a note's frontmatter `keywords:` line, adding the line (or a
+/// minimal frontmatter block) when the note has none.
+fn merge_keywords(text: &str, stem: &str, new: &str) -> String {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return match keywords_line(new) {
+            Some(k) => format!("---\nname: {stem}\nkeywords: {k}\n---\n\n{text}"),
+            None => text.to_string(),
+        };
+    };
+    let Some(end) = rest.find("\n---") else {
+        return text.to_string();
+    };
+    let fm = &rest[..end];
+    let have = fm
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("keywords:"))
+        .unwrap_or("")
+        .trim();
+    let Some(merged) = keywords_line(&format!("{have},{new}")) else {
+        return text.to_string();
+    };
+    let mut out = String::from("---\n");
+    let mut done = false;
+    for l in fm.lines() {
+        if l.trim_start().starts_with("keywords:") {
+            out.push_str(&format!("keywords: {merged}\n"));
+            done = true;
+        } else {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    if !done {
+        out.push_str(&format!("keywords: {merged}\n"));
+    }
+    out.push_str("---");
+    out.push_str(&rest[end + 4..]);
+    out
+}
+
 /// Topic name → note file stem: lowercase ASCII letters, digits and dashes.
 pub fn slugify(topic: &str) -> Option<String> {
     let mut s = String::new();
@@ -162,6 +223,7 @@ pub fn remember(
     fact: &str,
     description: Option<&str>,
     kind: Option<&str>,
+    keywords: Option<&str>,
 ) -> Result<String, String> {
     let fact = fact.trim();
     if fact.is_empty() {
@@ -175,7 +237,7 @@ pub fn remember(
     if !TYPES.contains(&kind) {
         return Err(format!("`type` must be one of {}", TYPES.join(", ")));
     }
-    for t in [Some(fact), description, Some(topic)].into_iter().flatten() {
+    for t in [Some(fact), description, keywords, Some(topic)].into_iter().flatten() {
         if let Some(why) = looks_secret(t) {
             return Err(format!(
                 "refused: this looks like it contains {why}. Never store credentials; record WHERE the secret lives (file, vault entry), not its value."
@@ -195,15 +257,23 @@ pub fn remember(
         fact.lines().collect::<Vec<_>>().join("\n  ")
     );
     let created = !path.exists();
+    let kw = keywords.and_then(keywords_line);
     let text = if created {
         let desc = one_line(description.unwrap_or(fact));
         let desc: String = desc.chars().take(150).collect();
+        let kw = kw.map(|k| format!("keywords: {k}\n")).unwrap_or_default();
         format!(
-            "---\nname: {stem}\ndescription: {}\nmetadata:\n  type: {kind}\n  source: {agent}\n  created: {date}\n---\n\n{bullet}",
+            "---\nname: {stem}\ndescription: {}\n{kw}metadata:\n  type: {kind}\n  source: {agent}\n  created: {date}\n---\n\n{bullet}",
             desc.replace('\n', " ")
         )
     } else {
-        let mut t = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let t = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        // Keep the aliases in the frontmatter (where the indexer reads them), unioned with
+        // whatever the note already carries.
+        let mut t = match keywords {
+            Some(k) => merge_keywords(&t, &stem, k),
+            None => t,
+        };
         if !t.ends_with('\n') {
             t.push('\n');
         }
@@ -307,9 +377,11 @@ mod tests {
             "CI cache is keyed on the lockfile",
             Some("CI cache notes"),
             None,
+            Some("build cache, ci, lockfile, pipeline"),
         )
         .unwrap();
         assert!(r.starts_with("Created"));
+        // A second write merges its aliases into the same frontmatter line.
         remember(
             &v,
             "claude",
@@ -317,15 +389,36 @@ mod tests {
             "stale after toolchain bumps\nclear it manually",
             None,
             None,
+            Some("CI, artifact cache, Pipeline"),
         )
         .unwrap();
         let t = fs::read_to_string(v.join("build-cache.md")).unwrap();
         assert!(t.starts_with("---\nname: build-cache\ndescription: CI cache notes\n"));
+        assert!(
+            t.contains("keywords: build cache, ci, lockfile, pipeline, artifact cache\n"),
+            "merged, deduped keywords: {t}"
+        );
         assert!(t.contains("  source: bot-a\n"));
         assert!(t.contains("(bot-a): CI cache is keyed on the lockfile\n"));
         assert!(t.contains("(claude): stale after toolchain bumps\n  clear it manually\n"));
-        assert!(remember(&v, "bot-a", "x", "PASSWORD=supersecret1", None, None).is_err());
-        assert!(remember(&v, "bot-a", "x", "fine", None, Some("bogus")).is_err());
+        assert!(remember(&v, "bot-a", "x", "PASSWORD=supersecret1", None, None, None).is_err());
+        assert!(remember(&v, "bot-a", "x", "fine", None, Some("bogus"), None).is_err());
+        // A credential hidden in the aliases is refused too.
+        assert!(
+            remember(
+                &v,
+                "bot-a",
+                "y",
+                "fine",
+                None,
+                None,
+                Some("sk-live-abcdefghijklmnopqrstuvwx")
+            )
+            .is_err()
+        );
+        // Aliases are optional and sanitised.
+        assert_eq!(keywords_line(" a , b ,A, ,c; ").as_deref(), Some("a, b, c"));
+        assert_eq!(keywords_line("   "), None);
         fs::remove_dir_all(&v).unwrap();
     }
 }
