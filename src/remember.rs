@@ -5,6 +5,7 @@
 //! tagged with the agent that wrote it. Writes are serialised with a lock file,
 //! written atomically, and committed to git when the vault is a repository.
 
+use crate::index::{yaml_unquote, yaml_value};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -39,7 +40,7 @@ pub fn keywords_line(raw: &str) -> Option<String> {
 fn merge_keywords(text: &str, stem: &str, new: &str) -> String {
     let Some(rest) = text.strip_prefix("---\n") else {
         return match keywords_line(new) {
-            Some(k) => format!("---\nname: {stem}\nkeywords: {k}\n---\n\n{text}"),
+            Some(k) => format!("---\nname: {stem}\nkeywords: {}\n---\n\n{text}", yaml_value(&k)),
             None => text.to_string(),
         };
     };
@@ -50,8 +51,8 @@ fn merge_keywords(text: &str, stem: &str, new: &str) -> String {
     let have = fm
         .lines()
         .find_map(|l| l.trim().strip_prefix("keywords:"))
-        .unwrap_or("")
-        .trim();
+        .map(yaml_unquote)
+        .unwrap_or_default();
     let Some(merged) = keywords_line(&format!("{have},{new}")) else {
         return text.to_string();
     };
@@ -59,7 +60,7 @@ fn merge_keywords(text: &str, stem: &str, new: &str) -> String {
     let mut done = false;
     for l in fm.lines() {
         if l.trim_start().starts_with("keywords:") {
-            out.push_str(&format!("keywords: {merged}\n"));
+            out.push_str(&format!("keywords: {}\n", yaml_value(&merged)));
             done = true;
         } else {
             out.push_str(l);
@@ -67,7 +68,7 @@ fn merge_keywords(text: &str, stem: &str, new: &str) -> String {
         }
     }
     if !done {
-        out.push_str(&format!("keywords: {merged}\n"));
+        out.push_str(&format!("keywords: {}\n", yaml_value(&merged)));
     }
     out.push_str("---");
     out.push_str(&rest[end + 4..]);
@@ -286,10 +287,12 @@ pub fn remember(
     let text = if created {
         let desc = one_line(description.unwrap_or(fact));
         let desc: String = desc.chars().take(150).collect();
-        let kw = kw.map(|k| format!("keywords: {k}\n")).unwrap_or_default();
+        let kw = kw
+            .map(|k| format!("keywords: {}\n", yaml_value(&k)))
+            .unwrap_or_default();
         format!(
             "---\nname: {stem}\ndescription: {}\n{kw}metadata:\n  type: {kind}\n  source: {agent}\n  created: {date}\n---\n\n{bullet}",
-            desc.replace('\n', " ")
+            yaml_value(&desc.replace('\n', " "))
         )
     } else {
         let t = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -321,10 +324,10 @@ pub fn remember(
     ))
 }
 
-/// Rewrite lines of notes in the vault: under the vault lock, each file is re-read, every
-/// line `fix` returns a replacement for is replaced, changed files are written atomically
-/// and committed together as `{agent}: {what}`. Files outside the vault are refused.
-/// Returns how many lines changed.
+/// Rewrite notes in the vault: under the vault lock, each file is re-read and passed to
+/// `fix`, which returns the new text and how many lines it changed (`None`: no change);
+/// changed files are written atomically and committed together as `{agent}: {what}`.
+/// Files outside the vault are refused. Returns how many lines changed.
 ///
 /// # Errors
 /// A file outside the vault, or an I/O error (files already written stay written).
@@ -333,7 +336,7 @@ pub fn rewrite_lines(
     files: &[std::path::PathBuf],
     agent: &str,
     what: &str,
-    fix: &dyn Fn(&str) -> Option<String>,
+    fix: &dyn Fn(&str) -> Option<(String, usize)>,
 ) -> Result<usize, String> {
     if let Some(f) = files.iter().find(|f| f.parent() != Some(vault)) {
         return Err(format!("{} is not in the vault {}", f.display(), vault.display()));
@@ -343,25 +346,9 @@ pub fn rewrite_lines(
     let (mut changed, mut names) = (0, Vec::new());
     for path in files {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let mut out = String::with_capacity(text.len());
-        let mut n = 0;
-        for line in text.split_inclusive('\n') {
-            let (body, nl) = match line.strip_suffix('\n') {
-                Some(b) => (b, "\n"),
-                None => (line, ""),
-            };
-            match fix(body) {
-                Some(new) => {
-                    out.push_str(&new);
-                    out.push_str(nl);
-                    n += 1;
-                }
-                None => out.push_str(line),
-            }
-        }
-        if n == 0 {
+        let Some((out, n)) = fix(&text).filter(|(_, n)| *n > 0) else {
             continue;
-        }
+        };
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -427,7 +414,10 @@ mod tests {
         fs::create_dir_all(&vault).unwrap();
         let a = vault.join("a.md");
         fs::write(&a, "---\nname: a\n---\n- old x\nkeep\n- old y").unwrap();
-        let fix = |l: &str| l.strip_prefix("- old ").map(|r| format!("- new {r}"));
+        let fix = |t: &str| {
+            let n = t.matches("- old ").count();
+            (n > 0).then(|| (t.replace("- old ", "- new "), n))
+        };
         let n = rewrite_lines(&vault, std::slice::from_ref(&a), "test", "renew", &fix).unwrap();
         assert_eq!(n, 2);
         // Untouched lines and the missing final newline are kept byte for byte.
@@ -534,6 +524,25 @@ mod tests {
         assert!(t.contains("  source: bot-a\n"));
         assert!(t.contains("(bot-a): CI cache is keyed on the lockfile\n"));
         assert!(t.contains("(claude): stale after toolchain bumps\n  clear it manually\n"));
+        // A description with `: ` (the usual "date: what happened") is quoted, so the
+        // frontmatter stays valid YAML, and reads back unchanged.
+        remember(
+            &v,
+            "bot-a",
+            "deploys",
+            "2026-01-04: moved to blue/green \"canary\" first",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let t = fs::read_to_string(v.join("deploys.md")).unwrap();
+        assert!(
+            t.contains("description: \"2026-01-04: moved to blue/green \\\"canary\\\" first\"\n"),
+            "{t}"
+        );
+        let (meta, _) = crate::index::split_frontmatter(&t);
+        assert_eq!(meta.description, "2026-01-04: moved to blue/green \"canary\" first");
         assert!(remember(&v, "bot-a", "x", "PASSWORD=supersecret1", None, None, None).is_err());
         assert!(remember(&v, "bot-a", "x", "fine", None, Some("bogus"), None).is_err());
         // A credential hidden in the aliases is refused too.

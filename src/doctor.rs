@@ -4,7 +4,7 @@
 //! prefixed name, bullets that repeat their date, status lines that have likely gone stale,
 //! `[[links]]` to notes that don't exist, and anything that looks like a credential.
 
-use crate::index::split_frontmatter;
+use crate::index::{split_frontmatter, yaml_value};
 use crate::remember::{is_date, looks_secret};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -22,6 +22,7 @@ pub enum Kind {
     PrefixedDuplicate,
     LargeNote,
     NoDescription,
+    BadFrontmatter,
     DoubleDate,
     StaleStatus,
     BrokenLink,
@@ -35,6 +36,7 @@ impl Kind {
             Kind::PrefixedDuplicate => "prefixed-duplicate",
             Kind::LargeNote => "large-note",
             Kind::NoDescription => "no-description",
+            Kind::BadFrontmatter => "bad-frontmatter",
             Kind::DoubleDate => "double-date",
             Kind::StaleStatus => "stale-status",
             Kind::BrokenLink => "broken-link",
@@ -54,6 +56,9 @@ impl Kind {
             }
             Kind::NoDescription => {
                 "no `description:` in the frontmatter, so hits from this note show no `about:` line and the note has no summary to match"
+            }
+            Kind::BadFrontmatter => {
+                "unquoted frontmatter value that strict YAML parsers reject or cut short (`: ` or ` #` inside it): quote it"
             }
             Kind::DoubleDate => "bullet repeats its own date at the start of the fact: drop the second copy",
             Kind::StaleStatus => {
@@ -147,6 +152,105 @@ pub fn undouble_date(line: &str) -> Option<String> {
     Some(format!("{}{rest}", &line[..start]))
 }
 
+/// Frontmatter keys memdex reads, and so may repair.
+const FM_KEYS: &[&str] = &["name", "description", "keywords"];
+
+/// A top-level frontmatter line (`description: …`) with its value quoted, when the value is
+/// a plain scalar that YAML would reject or read differently. `None` when it is fine.
+pub fn quote_frontmatter_line(line: &str) -> Option<String> {
+    let (key, value) = line.split_once(':')?;
+    if !FM_KEYS.contains(&key) {
+        return None;
+    }
+    let v = value.trim();
+    if v.is_empty() || whole_quoted_scalar(v) {
+        return None;
+    }
+    // Only what breaks parsing or truncates: a stricter `yaml_value` would also quote
+    // harmless values such as `yes`.
+    // A value that opens a quote but goes on after it closes (`"Build Bot" app`) is broken too.
+    let broken = v.starts_with(['"', '\''])
+        || v.contains(": ")
+        || v.ends_with(':')
+        || v.contains(" #")
+        || v.starts_with([
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '%', '@', '`',
+        ]);
+    broken.then(|| format!("{key}: {}", yaml_value(v)))
+}
+
+/// Whether `v` is exactly one quoted YAML scalar: the quote it opens closes at its end.
+fn whole_quoted_scalar(v: &str) -> bool {
+    let mut chars = v.char_indices();
+    match chars.next() {
+        Some((_, '"')) => {
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '"' => return i + 1 == v.len(),
+                    _ => {}
+                }
+            }
+            false
+        }
+        Some((_, '\'')) => {
+            let b = v.as_bytes();
+            let mut i = 1;
+            while i < b.len() {
+                if b[i] == b'\'' {
+                    if b.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    return i + 1 == b.len();
+                }
+                i += 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `text` with every mechanical problem repaired: unquoted frontmatter values quoted and
+/// repeated bullet dates dropped. `None` when nothing changed; else the text and how many
+/// lines changed.
+pub fn fix_text(text: &str) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(text.len());
+    let mut n = 0;
+    // 0: before frontmatter, 1: inside it, 2: body.
+    let mut state = 0;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let (body, nl) = line.strip_suffix('\n').map_or((line, ""), |b| (b, "\n"));
+        let fixed = match state {
+            0 if i == 0 && body == "---" => {
+                state = 1;
+                None
+            }
+            1 if body == "---" => {
+                state = 2;
+                None
+            }
+            1 => quote_frontmatter_line(body),
+            _ => {
+                state = 2;
+                undouble_date(body)
+            }
+        };
+        match fixed {
+            Some(f) => {
+                out.push_str(&f);
+                out.push_str(nl);
+                n += 1;
+            }
+            None => out.push_str(line),
+        }
+    }
+    (n > 0).then_some((out, n))
+}
+
 /// Phrases that describe a state expected to change soon.
 const STATUS_PHRASES: &[&str] = &[
     "not pushed",
@@ -159,7 +263,10 @@ const STATUS_PHRASES: &[&str] = &[
     "wip",
     "todo",
     "to do:",
-    "next step",
+    // "next step: …" / "next step = …" is a plan; "goal = usage + next step" is not.
+    "next step:",
+    "next step =",
+    "next steps:",
     "blocked on",
     "not deployed",
     "not released",
@@ -237,6 +344,17 @@ pub fn check(notes: &[NoteFile], today: &str) -> Vec<Finding> {
         let (meta, _) = split_frontmatter(&text);
         if meta.description.trim().is_empty() {
             out.push(finding(Kind::NoDescription, None, String::new()));
+        }
+        if let Some(fm) = text
+            .strip_prefix("---\n")
+            .and_then(|r| r.split_once("\n---"))
+            .map(|(fm, _)| fm)
+        {
+            for (i, line) in fm.lines().enumerate() {
+                if quote_frontmatter_line(line).is_some() {
+                    out.push(finding(Kind::BadFrontmatter, Some(i + 2), clip(line, 70)));
+                }
+            }
         }
 
         // The newest date seen so far stands in for undated lines below it.
@@ -368,9 +486,14 @@ mod tests {
                 ("home", "bare", "no frontmatter at all\n"),
                 (
                     "home",
+                    "colon",
+                    "---\nname: colon\ndescription: 2026-01-05: moved\n---\nbody\n",
+                ),
+                (
+                    "home",
                     "status",
                     &format!(
-                        "{fm}- 2026-01-02 (bot): fix NOT pushed yet\n- 2026-03-01 (bot): wiped the cache\n\
+                        "{fm}- 2026-01-02 (bot): fix NOT pushed yet\n- 2026-01-02 (bot): goal = usage + next step\n- 2026-03-01 (bot): wiped the cache\n\
                          - 2026-03-01 (bot): pending review\nsee [[build-cache]] and [[gone-note]], not `[[toml.table]]`\n"
                     ),
                 ),
@@ -391,17 +514,61 @@ mod tests {
                 (Kind::PrefixedDuplicate, "shared/shared-build-cache".into(), None),
                 (Kind::LargeNote, "home/big".into(), None),
                 (Kind::NoDescription, "home/bare".into(), None),
+                (Kind::BadFrontmatter, "home/colon".into(), Some(3)),
                 (Kind::DoubleDate, "shared/build-cache".into(), Some(5)),
                 // "not pushed" on 01-02 is 67 days old; "pending" on 03-01 is 9 days old and
                 // `wiped` is not `wip`.
                 (Kind::StaleStatus, "home/status".into(), Some(5)),
-                (Kind::BrokenLink, "home/status".into(), Some(8)),
+                (Kind::BrokenLink, "home/status".into(), Some(9)),
                 (Kind::SameName, "build-cache".into(), None),
             ],
             "{f:#?}"
         );
         // The secret's value is never echoed.
         assert!(!report(&f, notes.len()).contains("abcdef123456"));
+    }
+
+    #[test]
+    fn frontmatter_values_get_quoted_only_when_broken() {
+        let q = |l: &str| quote_frontmatter_line(l);
+        assert_eq!(
+            q("description: 2026-01-05: moved the cache").as_deref(),
+            Some("description: \"2026-01-05: moved the cache\"")
+        );
+        assert_eq!(
+            q("description: **bold** start").as_deref(),
+            Some("description: \"**bold** start\"")
+        );
+        assert_eq!(
+            q("description: says \"hi\": ok").as_deref(),
+            Some("description: \"says \\\"hi\\\": ok\"")
+        );
+        assert_eq!(q("description: plain words, fine"), None);
+        assert_eq!(q("description: \"already: quoted\""), None);
+        assert_eq!(q("description: 'single: quoted, it''s fine'"), None);
+        assert_eq!(
+            q("description: \"Build Bot\" app: on :8080").as_deref(),
+            Some("description: \"\\\"Build Bot\\\" app: on :8080\""),
+            "a quote that closes early is not a quoted value"
+        );
+        assert_eq!(q("  type: a: b"), None, "nested keys are left alone");
+        assert_eq!(q("other: a: b"), None, "only keys memdex reads");
+        // The quoted value reads back as the original text.
+        let fixed = q("description: a \"b\": c #d").unwrap();
+        let (meta, _) = split_frontmatter(&format!("---\n{fixed}\n---\nbody"));
+        assert_eq!(meta.description, "a \"b\": c #d");
+    }
+
+    #[test]
+    fn fix_text_repairs_frontmatter_and_bullets_only() {
+        let t = "---\nname: x\ndescription: 2026-01-05: thing\n---\n\ndescription: body text: kept\n- 2026-01-05 (bot): 2026-01-05: fact\n- keep";
+        let (out, n) = fix_text(t).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(
+            out,
+            "---\nname: x\ndescription: \"2026-01-05: thing\"\n---\n\ndescription: body text: kept\n- 2026-01-05 (bot): fact\n- keep"
+        );
+        assert_eq!(fix_text("---\nname: x\n---\nfine\n"), None);
     }
 
     #[test]

@@ -1102,6 +1102,71 @@ impl Meta {
     }
 }
 
+/// A frontmatter value written as YAML: plain when a YAML parser reads it back unchanged,
+/// otherwise double-quoted. Plain `a: b` is a YAML error and ` #` starts a comment, so
+/// descriptions like "2026-01-05: moved the cache" must be quoted.
+pub fn yaml_value(s: &str) -> String {
+    const INDICATORS: &[char] = &[
+        '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`',
+    ];
+    let plain = !s.is_empty()
+        && s == s.trim()
+        && !s.starts_with(INDICATORS)
+        && !s.contains(": ")
+        && !s.ends_with(':')
+        && !s.contains(" #")
+        && !s.contains(['\n', '\t', '\r'])
+        && !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
+        );
+    if plain {
+        return s.to_string();
+    }
+    let mut q = String::with_capacity(s.len() + 2);
+    q.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => q.push_str("\\\\"),
+            '"' => q.push_str("\\\""),
+            '\n' => q.push_str("\\n"),
+            '\t' => q.push_str("\\t"),
+            '\r' => q.push_str("\\r"),
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+/// A YAML scalar's text: double-quoted (with `\` escapes), single-quoted (`''` for `'`)
+/// or plain.
+pub fn yaml_unquote(v: &str) -> String {
+    let v = v.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let mut out = String::with_capacity(v.len());
+        let mut it = v[1..v.len() - 1].chars();
+        while let Some(c) = it.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        }
+        return out;
+    }
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        return v[1..v.len() - 1].replace("''", "'");
+    }
+    v.to_string()
+}
+
 /// A note's frontmatter fields and the text after it.
 pub fn split_frontmatter(text: &str) -> (Meta, &str) {
     let Some(rest) = text.strip_prefix("---\n") else {
@@ -1114,11 +1179,7 @@ pub fn split_frontmatter(text: &str) -> (Meta, &str) {
     let body = rest[end + 4..].trim_start_matches('-').trim_start_matches('\n');
     let get = |key: &str| {
         fm.lines()
-            .find_map(|l| {
-                l.trim()
-                    .strip_prefix(key)
-                    .map(|v| v.trim().trim_matches('"').to_string())
-            })
+            .find_map(|l| l.trim().strip_prefix(key).map(yaml_unquote))
             .unwrap_or_default()
     };
     (

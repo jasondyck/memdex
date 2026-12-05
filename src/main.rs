@@ -711,8 +711,9 @@ fn main() {
                 .collect();
             let mut findings = doctor::check(&notes, &remember::today());
             if fix {
-                // Only double dates are mechanical enough to fix unasked, and only in the
-                // vault, where every write is a git commit.
+                // Only mechanical repairs (repeated bullet dates, unquoted frontmatter values),
+                // and only in the vault, where every write is a git commit.
+                let fixable = |k: doctor::Kind| matches!(k, doctor::Kind::DoubleDate | doctor::Kind::BadFrontmatter);
                 let vault = srv
                     .cfg
                     .write_dir
@@ -720,23 +721,24 @@ fn main() {
                     .unwrap_or_else(|| die("--fix needs a vault (--write-dir)"));
                 let mut files: Vec<PathBuf> = findings
                     .iter()
-                    .filter(|f| f.kind == doctor::Kind::DoubleDate && f.path.parent() == Some(vault.as_path()))
+                    .filter(|f| fixable(f.kind) && f.path.parent() == Some(vault.as_path()))
                     .map(|f| f.path.clone())
                     .collect();
+                files.sort();
                 files.dedup();
                 let outside = findings
                     .iter()
-                    .filter(|f| f.kind == doctor::Kind::DoubleDate && f.path.parent() != Some(vault.as_path()))
+                    .filter(|f| fixable(f.kind) && f.path.parent() != Some(vault.as_path()))
                     .count();
                 let n = remember::rewrite_lines(
                     &vault,
                     &files,
                     &srv.cfg.agent,
-                    "doctor --fix: drop repeated bullet dates",
-                    &doctor::undouble_date,
+                    "doctor --fix: quote frontmatter values, drop repeated bullet dates",
+                    &doctor::fix_text,
                 )
                 .unwrap_or_else(|e| die(e));
-                eprintln!("fixed {n} double-dated bullets in {} notes", files.len());
+                eprintln!("fixed {n} lines in {} notes", files.len());
                 if outside > 0 {
                     eprintln!("left {outside} outside the vault {} (not under git)", vault.display());
                 }

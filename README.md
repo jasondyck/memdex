@@ -90,7 +90,7 @@ memdex read build-cache gotcha
 memdex remember build-cache "Cache is now keyed on the lockfile hash" --agent me
 memdex update [--check] [--version vX.Y.Z]
 memdex stats [--json]          # also --stats / --about
-memdex doctor [--json] [--fix] # health report on the notes; --fix drops repeated bullet dates
+memdex doctor [--json] [--fix] # health report on the notes; --fix repairs the mechanical problems
 memdex bench bench/example/cases.tsv --dir bench/example/notes
 ```
 
@@ -253,8 +253,9 @@ report is the `stats` MCP tool, so an agent can answer "is X indexed?" itself.
 
 ### Checking the notes' health
 `memdex doctor` reads every indexed note and reports what hurts recall or trust. It changes nothing
-unless you pass `--fix`, which repairs only the double dates, only in the `remember` vault, as one
-git commit there (`git revert` undoes it). Everything else needs judgement and is left to you.
+unless you pass `--fix`, which repairs only the mechanical problems (unquoted frontmatter values and
+double dates), only in the `remember` vault, as one git commit there (`git revert` undoes it).
+Everything else needs judgement and is left to you.
 ```text
 $ memdex doctor
 57 notes checked, 6 findings.
@@ -275,6 +276,7 @@ double-date (2): bullet repeats its own date at the start of the fact: drop the 
 | `prefixed-duplicate` | `projects-foo` / `<label>-foo` next to an existing note `foo` |
 | `large-note` | notes over 10 KB: search shows one ~3,000-char piece at a time |
 | `no-description` | no frontmatter `description:`, so hits have no `about:` line |
+| `bad-frontmatter` | a `name`/`description`/`keywords` value that strict YAML rejects or cuts short: `description: 2026-01-05: moved…` (unquoted `: ` or ` #`), or a quote that closes early |
 | `double-date` | `- 2026-01-05 (agent): 2026-01-05: …` |
 | `stale-status` | "not pushed", "pending", "waiting on", "TODO"… on a line dated over 30 days ago |
 | `broken-link` | `[[name]]` with no such note (inline code and dotted TOML tables are skipped) |
