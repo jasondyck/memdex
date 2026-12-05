@@ -134,13 +134,17 @@ pub fn looks_secret(text: &str) -> Option<&'static str> {
                 return Some("a credential assignment");
             }
         }
-        // Long random-looking strings: mixed case + digits, 32+ chars.
+        // Long random-looking strings: 32+ token characters with an unbroken run of 16+
+        // that mixes upper case, lower case and digits. Paths, ENV_VAR=value pairs and
+        // hyphenated names are words joined by separators and never have such a run.
         let alnum = w.len() >= 32 && w.chars().all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c));
-        if alnum
-            && w.chars().any(|c| c.is_ascii_uppercase())
-            && w.chars().any(|c| c.is_ascii_lowercase())
-            && w.chars().any(|c| c.is_ascii_digit())
-        {
+        let random_run = |r: &str| {
+            r.len() >= 16
+                && r.chars().any(|c| c.is_ascii_uppercase())
+                && r.chars().any(|c| c.is_ascii_lowercase())
+                && r.chars().any(|c| c.is_ascii_digit())
+        };
+        if alnum && w.split(|c: char| !c.is_ascii_alphanumeric()).any(random_run) {
             return Some("a long random-looking string");
         }
     }
@@ -159,7 +163,7 @@ pub fn looks_secret(text: &str) -> Option<&'static str> {
 
 /// Today's local date as YYYY-MM-DD. Asks the OS for the local date (`date` on Unix,
 /// PowerShell on Windows — never cmd's interactive `date`), falling back to UTC.
-fn today() -> String {
+pub fn today() -> String {
     #[cfg(unix)]
     let local = Command::new("date").arg("+%F").output();
     #[cfg(windows)]
@@ -317,17 +321,83 @@ pub fn remember(
     ))
 }
 
+/// Rewrite lines of notes in the vault: under the vault lock, each file is re-read, every
+/// line `fix` returns a replacement for is replaced, changed files are written atomically
+/// and committed together as `{agent}: {what}`. Files outside the vault are refused.
+/// Returns how many lines changed.
+///
+/// # Errors
+/// A file outside the vault, or an I/O error (files already written stay written).
+pub fn rewrite_lines(
+    vault: &Path,
+    files: &[std::path::PathBuf],
+    agent: &str,
+    what: &str,
+    fix: &dyn Fn(&str) -> Option<String>,
+) -> Result<usize, String> {
+    if let Some(f) = files.iter().find(|f| f.parent() != Some(vault)) {
+        return Err(format!("{} is not in the vault {}", f.display(), vault.display()));
+    }
+    let lock = File::create(vault.join(".memdex.lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let (mut changed, mut names) = (0, Vec::new());
+    for path in files {
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut out = String::with_capacity(text.len());
+        let mut n = 0;
+        for line in text.split_inclusive('\n') {
+            let (body, nl) = match line.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (line, ""),
+            };
+            match fix(body) {
+                Some(new) => {
+                    out.push_str(&new);
+                    out.push_str(nl);
+                    n += 1;
+                }
+                None => out.push_str(line),
+            }
+        }
+        if n == 0 {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = vault.join(format!(".{name}.tmp"));
+        {
+            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        changed += n;
+        names.push(name);
+    }
+    if !names.is_empty() {
+        commit_files(vault, &names, agent, &format!("{agent}: {what} ({changed} lines)"));
+    }
+    drop(lock);
+    Ok(changed)
+}
+
 /// Best-effort git commit so every write is attributable and reversible.
 fn commit(vault: &Path, stem: &str, agent: &str, created: bool) {
+    let msg = format!("{agent}: {} {stem}", if created { "create" } else { "update" });
+    commit_files(vault, &[format!("{stem}.md")], agent, &msg);
+}
+
+fn commit_files(vault: &Path, files: &[String], agent: &str, msg: &str) {
     if !vault.join(".git").exists() {
         return;
     }
-    let file = format!("{stem}.md");
-    let msg = format!("{agent}: {} {stem}", if created { "create" } else { "update" });
     let ok = Command::new("git")
         .arg("-C")
         .arg(vault)
-        .args(["add", "--", &file])
+        .args(["add", "--"])
+        .args(files)
         .status()
         .is_ok_and(|s| s.success());
     if ok {
@@ -340,7 +410,8 @@ fn commit(vault: &Path, stem: &str, agent: &str, created: bool) {
                 "-c",
                 "user.email=memdex@localhost",
             ])
-            .args(["commit", "-q", "--no-verify", "-m", &msg, "--", &file])
+            .args(["commit", "-q", "--no-verify", "-m", msg, "--"])
+            .args(files)
             .status();
     }
 }
@@ -348,6 +419,27 @@ fn commit(vault: &Path, stem: &str, agent: &str, created: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrite_lines_changes_only_fixed_lines() {
+        let vault = std::env::temp_dir().join(format!("memdex-rewrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(&vault).unwrap();
+        let a = vault.join("a.md");
+        fs::write(&a, "---\nname: a\n---\n- old x\nkeep\n- old y").unwrap();
+        let fix = |l: &str| l.strip_prefix("- old ").map(|r| format!("- new {r}"));
+        let n = rewrite_lines(&vault, std::slice::from_ref(&a), "test", "renew", &fix).unwrap();
+        assert_eq!(n, 2);
+        // Untouched lines and the missing final newline are kept byte for byte.
+        assert_eq!(
+            fs::read_to_string(&a).unwrap(),
+            "---\nname: a\n---\n- new x\nkeep\n- new y"
+        );
+        assert!(!vault.join(".a.md.tmp").exists());
+        let outside = std::env::temp_dir().join("elsewhere.md");
+        assert!(rewrite_lines(&vault, &[outside], "test", "x", &fix).is_err());
+        let _ = fs::remove_dir_all(&vault);
+    }
 
     #[test]
     fn dates() {
@@ -384,6 +476,8 @@ mod tests {
         assert!(looks_secret("the root password is Tr0ub4dor").is_some());
         assert!(looks_secret("key aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5").is_some());
         assert!(looks_secret("-----BEGIN OPENSSH PRIVATE KEY-----").is_some());
+        // A base64 secret with `/` and `+` still has long random runs.
+        assert!(looks_secret("secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY9x").is_some());
     }
 
     #[test]
@@ -395,6 +489,11 @@ mod tests {
             "commit 3f6a9c1e8b2d4f70a5c3e1b9d7f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6f8",
             "password: <stored in Bitwarden>",
             "uuid 123e4567-e89b-12d3-a456-426614174000",
+            // Paths, env-var pairs and hyphenated names: words joined by separators.
+            "model at models/Example-Org/Big-Model-7B-Instruct-v2-GGUF",
+            "set BUILD_CACHE_DIR_FOR_CI_RUNNERS_2026=on",
+            "flags --enable-features=VaapiVideoDecoder,UseOzonePlatform2",
+            "path /srv/2026/11/04/Report_Final/Version2/Data",
         ] {
             assert!(looks_secret(ok).is_none(), "{ok}");
         }

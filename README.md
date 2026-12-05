@@ -90,6 +90,7 @@ memdex read build-cache gotcha
 memdex remember build-cache "Cache is now keyed on the lockfile hash" --agent me
 memdex update [--check] [--version vX.Y.Z]
 memdex stats [--json]          # also --stats / --about
+memdex doctor [--json] [--fix] # health report on the notes; --fix drops repeated bullet dates
 memdex bench bench/example/cases.tsv --dir bench/example/notes
 ```
 
@@ -249,6 +250,37 @@ memdex 0.6.1 — standalone binary (memdex update)
 ```
 Files "with conversation" excludes sessions that only ran commands. `--json` for scripts; the same
 report is the `stats` MCP tool, so an agent can answer "is X indexed?" itself.
+
+### Checking the notes' health
+`memdex doctor` reads every indexed note and reports what hurts recall or trust. It changes nothing
+unless you pass `--fix`, which repairs only the double dates, only in the `remember` vault, as one
+git commit there (`git revert` undoes it). Everything else needs judgement and is left to you.
+```text
+$ memdex doctor
+57 notes checked, 6 findings.
+
+prefixed-duplicate (1): named like a project-prefixed copy of an existing note (an agent passed `label-name` as the topic): merge it into that note
+  shared/projects-webshop-build-cache  → projects-webshop/build-cache
+
+large-note (1): search shows one ~3,000-char piece of a note this big at a time, so answers get cut off: split it into notes by topic
+  home/deploy-runbook  24 KB
+
+double-date (2): bullet repeats its own date at the start of the fact: drop the second copy
+  shared/build-cache:9  - 2026-01-05 (claude): 2026-01-05: cache is keyed on the lockfile…
+  …
+```
+| check | what it flags |
+|---|---|
+| `secret` | a line that looks like a credential (token formats, `password=…`, long random strings); the value is never printed |
+| `prefixed-duplicate` | `projects-foo` / `<label>-foo` next to an existing note `foo` |
+| `large-note` | notes over 10 KB: search shows one ~3,000-char piece at a time |
+| `no-description` | no frontmatter `description:`, so hits have no `about:` line |
+| `double-date` | `- 2026-01-05 (agent): 2026-01-05: …` |
+| `stale-status` | "not pushed", "pending", "waiting on", "TODO"… on a line dated over 30 days ago |
+| `broken-link` | `[[name]]` with no such note (inline code and dotted TOML tables are skipped) |
+| `same-name` | the same note name in more than one directory |
+
+`--json` gives `{notes, findings: [{kind, note, path, line, detail}]}` for scripts.
 
 ### Updating
 ```sh

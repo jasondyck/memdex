@@ -3,6 +3,7 @@
 //! the Criterion benchmarks in `benches/` call it directly.
 
 pub mod config;
+pub mod doctor;
 pub mod embed;
 pub mod fts;
 pub mod index;

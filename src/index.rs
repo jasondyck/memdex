@@ -348,6 +348,14 @@ impl Index {
         }
     }
 
+    /// Every indexed note as `(path, label)`, in directory order.
+    pub fn note_files(&self) -> Vec<(PathBuf, String)> {
+        self.paths
+            .iter()
+            .map(|n| (n.path.clone(), self.dirs[n.dir].1.clone()))
+            .collect()
+    }
+
     pub fn file_count(&self) -> usize {
         self.paths.len()
     }
@@ -1094,7 +1102,8 @@ impl Meta {
     }
 }
 
-fn split_frontmatter(text: &str) -> (Meta, &str) {
+/// A note's frontmatter fields and the text after it.
+pub fn split_frontmatter(text: &str) -> (Meta, &str) {
     let Some(rest) = text.strip_prefix("---\n") else {
         return (Meta::default(), text);
     };

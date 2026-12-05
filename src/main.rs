@@ -18,7 +18,7 @@ mod update;
 
 use memdex::config::{self, Config};
 use memdex::index::{self, Hit, Index, Source, Tuning, read_file};
-use memdex::{embed, porter, remember, transcripts};
+use memdex::{doctor, embed, porter, remember, transcripts};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -542,6 +542,7 @@ fn main() {
         None => Tuning::default(),
     };
     let json_out = take_flag(&mut args, "--json");
+    let fix = take_flag(&mut args, "--fix");
     let cmd = match args.first().map(String::as_str) {
         Some("--stats" | "--about" | "about") => "stats".to_string(),
         Some(c) => c.to_string(),
@@ -700,6 +701,60 @@ fn main() {
             }
         }
         "stats" => println!("{}", stats_report(&mut srv, json_out)),
+        "doctor" => {
+            let _ = srv.index.refresh();
+            let notes: Vec<doctor::NoteFile> = srv
+                .index
+                .note_files()
+                .into_iter()
+                .map(|(path, label)| doctor::NoteFile { path, label })
+                .collect();
+            let mut findings = doctor::check(&notes, &remember::today());
+            if fix {
+                // Only double dates are mechanical enough to fix unasked, and only in the
+                // vault, where every write is a git commit.
+                let vault = srv
+                    .cfg
+                    .write_dir
+                    .clone()
+                    .unwrap_or_else(|| die("--fix needs a vault (--write-dir)"));
+                let mut files: Vec<PathBuf> = findings
+                    .iter()
+                    .filter(|f| f.kind == doctor::Kind::DoubleDate && f.path.parent() == Some(vault.as_path()))
+                    .map(|f| f.path.clone())
+                    .collect();
+                files.dedup();
+                let outside = findings
+                    .iter()
+                    .filter(|f| f.kind == doctor::Kind::DoubleDate && f.path.parent() != Some(vault.as_path()))
+                    .count();
+                let n = remember::rewrite_lines(
+                    &vault,
+                    &files,
+                    &srv.cfg.agent,
+                    "doctor --fix: drop repeated bullet dates",
+                    &doctor::undouble_date,
+                )
+                .unwrap_or_else(|e| die(e));
+                eprintln!("fixed {n} double-dated bullets in {} notes", files.len());
+                if outside > 0 {
+                    eprintln!("left {outside} outside the vault {} (not under git)", vault.display());
+                }
+                findings = doctor::check(&notes, &remember::today());
+            }
+            if json_out {
+                let v: Vec<Value> = findings
+                    .iter()
+                    .map(|f| {
+                        json!({"kind": f.kind.slug(), "note": f.note, "path": f.path.display().to_string(),
+                               "line": f.line, "detail": f.detail})
+                    })
+                    .collect();
+                println!("{}", json!({"notes": notes.len(), "findings": v}));
+            } else {
+                println!("{}", doctor::report(&findings, notes.len()));
+            }
+        }
         "bench" => bench(
             &mut srv,
             args.get(1).map(PathBuf::from),
@@ -709,7 +764,7 @@ fn main() {
             built,
             source,
         ),
-        _ => die("usage: memdex [serve|http|search|read|remember|update|stats|bench] … (see source header)"),
+        _ => die("usage: memdex [serve|http|search|read|remember|update|stats|doctor|bench] … (see source header)"),
     }
 }
 
