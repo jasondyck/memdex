@@ -357,8 +357,13 @@ impl Fts {
         self.by_path.values().filter(|v| !v.is_empty()).count()
     }
 
+    /// Live (not removed) sections.
     pub fn len(&self) -> usize {
         self.live
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
     }
 
     pub fn get(&self, id: i64) -> Option<&Doc> {

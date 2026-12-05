@@ -210,6 +210,20 @@ fn utc_date() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// `fact` without a leading copy of `date`: agents often start a fact with today's date,
+/// which the bullet already carries (`- 2026-01-05 (bot): 2026-01-05: …`). A different
+/// leading date is kept, since it may be when the thing happened.
+fn strip_date<'a>(fact: &'a str, date: &str) -> &'a str {
+    let Some(rest) = fact.strip_prefix(date) else {
+        return fact;
+    };
+    if !rest.starts_with([':', ' ', ',', '-', '—']) {
+        return fact;
+    }
+    let rest = rest.trim_start_matches([':', ' ', ',', '-', '—']);
+    if rest.is_empty() { fact } else { rest }
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -251,6 +265,7 @@ pub fn remember(
 
     let path = vault.join(format!("{stem}.md"));
     let date = today();
+    let fact = strip_date(fact, &date);
     // Continuation lines are indented so the fact stays one markdown bullet.
     let bullet = format!(
         "- {date} ({agent}): {}\n",
@@ -333,6 +348,19 @@ mod tests {
         assert!(is_date(&utc_date()), "{}", utc_date());
         assert!(is_date(&today()));
         assert!(!is_date("Mon Nov  2"));
+    }
+
+    #[test]
+    fn leading_date_is_not_doubled() {
+        let d = "2026-01-05";
+        assert_eq!(strip_date("2026-01-05: cache moved", d), "cache moved");
+        assert_eq!(strip_date("2026-01-05 memory finding: x", d), "memory finding: x");
+        assert_eq!(strip_date("2026-01-05 — done", d), "done");
+        // Another date may be when it happened: kept.
+        assert_eq!(strip_date("2026-01-04: cache moved", d), "2026-01-04: cache moved");
+        // Not a date prefix, or nothing after it.
+        assert_eq!(strip_date("2026-01-051 builds", d), "2026-01-051 builds");
+        assert_eq!(strip_date("2026-01-05", d), "2026-01-05");
     }
 
     #[test]

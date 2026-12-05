@@ -1,6 +1,6 @@
 [package]
 name = "memdex"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -10,6 +10,17 @@ description = "Fast, lightweight shared memory for AI agents over MCP"
 [dependencies]
 memchr = "2.8"
 serde_json = "1.0.154"
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "notes"
+harness = false
+
+[[bench]]
+name = "history"
+harness = false
 
 [profile.release]
 strip = true

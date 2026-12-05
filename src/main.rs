@@ -13,18 +13,12 @@
 //! OPTS: --config FILE | --agent NAME | --dir DIR | --write-dir DIR | --read-only
 //! Without --config: all ~/.claude/projects/*/memory dirs + ~/memory (writable).
 
-mod config;
-mod embed;
-mod fts;
 mod http;
-mod index;
-mod porter;
-mod remember;
-mod transcripts;
 mod update;
 
-use config::Config;
-use index::{Hit, Index, Source, Tuning, read_file};
+use memdex::config::{self, Config};
+use memdex::index::{self, Hit, Index, Source, Tuning, read_file};
+use memdex::{embed, porter, remember, transcripts};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -137,12 +131,12 @@ impl Server {
             }),
             json!({
                 "name": "read",
-                "description": "Read memory: `id` from a search hit returns that whole section; `file` (note name without .md) returns the note, optionally only the headings/paragraphs containing `section`.",
+                "description": "Read memory: `id` from a search hit returns that whole section; `file` returns the whole note, optionally only the headings/paragraphs containing `section`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": {"type": "integer"},
-                        "file": {"type": "string", "description": "e.g. `release-checklist`"},
+                        "file": {"type": "string", "description": "Note name as search shows it, e.g. `release-checklist` or `home/release-checklist`"},
                         "section": {"type": "string", "description": "Word or heading text, e.g. `gotcha`"},
                         "project": {"type": "string", "description": "Disambiguate a note name that exists in several projects"}
                     }
@@ -161,7 +155,7 @@ impl Server {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "topic": {"type": "string", "description": "Note name, e.g. `release-checklist`. Reuse an existing one from search when it fits."},
+                        "topic": {"type": "string", "description": "Note name, e.g. `release-checklist` (no project prefix). Reuse an existing one from search when it fits."},
                         "fact": {"type": "string", "description": "Self-contained fact with context (host, path, date, why)."},
                         "description": {"type": "string", "description": "One-line summary; used only when the topic is new."},
                         "type": {"type": "string", "enum": ["user", "feedback", "project", "reference"], "description": "Default `project`."},
@@ -199,7 +193,12 @@ impl Server {
                 Ok(format_hits_n(&self.index, &hits, full, SNIPPET_CHARS, Some(q)))
             }
             "read" => {
-                if let Some(id) = args.get("id").and_then(Value::as_i64) {
+                // Ids arrive as numbers, as strings, or copied with brackets (`"[42]"`).
+                let id = args.get("id").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str()?.trim().trim_matches(['[', ']']).parse().ok())
+                });
+                if let Some(id) = id {
                     return match self.index.chunk(id).map_err(|e| e.to_string())? {
                         Some(h) => Ok(format_hits_n(&self.index, &[h], true, 0, None)),
                         None => Err(format!(
@@ -207,7 +206,11 @@ impl Server {
                         )),
                     };
                 }
-                let file = s("file").ok_or("pass `id` or `file`")?;
+                // Agents also send the note as `topic` (remember's word) or `query`.
+                let file = s("file")
+                    .or_else(|| s("topic"))
+                    .or_else(|| s("query"))
+                    .ok_or("pass `id` (from a search hit) or `file` (a note name, e.g. `release-checklist` or `home/release-checklist`)")?;
                 self.index.refresh().map_err(|e| e.to_string())?;
                 let path = self.index.find_file(file, s("project"))?;
                 let text = read_file(&path, s("section"))?;
@@ -223,10 +226,13 @@ impl Server {
             "stats" => Ok(stats_report(self, false)),
             "remember" => {
                 let vault = self.cfg.write_dir.clone().ok_or("this agent is read-only")?;
-                let msg = remember::remember(
+                let asked = s("topic").ok_or("`topic` is required")?;
+                self.index.refresh().map_err(|e| e.to_string())?;
+                let topic = self.index.resolve_topic(asked);
+                let mut msg = remember::remember(
                     &vault,
                     &self.cfg.agent,
-                    s("topic").ok_or("`topic` is required")?,
+                    &topic,
                     s("fact").ok_or("`fact` is required")?,
                     s("description"),
                     s("type"),
@@ -234,6 +240,18 @@ impl Server {
                 )?;
                 // Make the new fact searchable immediately.
                 self.index.refresh().map_err(|e| e.to_string())?;
+                if remember::slugify(asked).as_deref() != Some(topic.as_str()) {
+                    msg.push_str(&format!(" (topic `{asked}` resolved to the note `{topic}`)"));
+                }
+                if msg.starts_with("Created") {
+                    let like = self.index.similar_names(&topic, 3);
+                    if !like.is_empty() {
+                        msg.push_str(&format!(
+                            " Existing notes with similar names: {}. If one covers the same thing, pass its name as `topic` next time.",
+                            like.join(", ")
+                        ));
+                    }
+                }
                 Ok(msg)
             }
             _ => Err(format!("unknown tool `{name}`")),
@@ -612,10 +630,11 @@ fn main() {
                 .write_dir
                 .clone()
                 .unwrap_or_else(|| die("read-only: no write dir"));
+            let topic = srv.index.resolve_topic(topic);
             match remember::remember(
                 &vault,
                 &srv.cfg.agent,
-                topic,
+                &topic,
                 fact,
                 None,
                 flag("--type"),

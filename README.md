@@ -34,6 +34,14 @@ note per result list. Snippets are query-focused: the lines with the most query 
 `remember` refuses credential-looking text (known token prefixes, `password=`/`?token=` values,
 PEM blocks, long mixed-case random strings, "password is …") and facts over 2000 chars.
 
+**Forgiving names.** `read` takes a note the way search prints it (`home/build-cache`), as
+`file`, `topic` or `query`, and ids as numbers or strings; a miss lists similar note names.
+`remember` writes to the existing note when the topic is given as `label/name` or with a project-label
+prefix (`projects-webshop-build-cache`), instead of creating a duplicate; a new note's reply
+names existing notes with similar names; a fact starting with today's date doesn't repeat it.
+(From real sessions: 4 of 17 `read` calls failed on argument names, and 3 of 31 vault notes were
+such duplicates.)
+
 **Keywords.** A note's frontmatter may carry `keywords: ci cache, build cache, pipeline cache` —
 search aliases (category words, synonyms, symptoms, how someone would ask) indexed with every
 section but never shown in snippets. They close vocabulary gaps when the question doesn't use the
@@ -132,6 +140,20 @@ byte-identical to 0.6 apart from keywords and the hint. `packaging/pgo-build.sh`
 profile-guided binary (~6% faster index builds).
 
 Static binary ~1 MB; `remember` 7 ms including the git commit.
+
+**Speed benchmarks (Criterion).** `benches/` times the hot paths on synthetic corpora built from
+the fictional `bench/example/notes` (200 and 2,000 notes; ~50 MB of generated transcripts):
+startup build, the per-call refresh, a whole `search` call, BM25 and substring ranking alone,
+snippets, the tokenizer, and the history build / refresh / ranking. Criterion is a dev-dependency
+only; the binary still has two dependencies.
+```sh
+cargo bench --bench notes -- --save-baseline before   # before a change
+cargo bench --bench notes -- --baseline before        # after: compares with p-values
+cargo bench --bench history
+cargo bench --bench notes -- 'notes/rank'              # one group
+```
+On the 8-core desktop: a `search` call at 200 notes is ~265 µs, of which ~230 µs is the refresh
+(listing directories and stat-ing every note so results are never stale) and ~30 µs is ranking.
 Run your own: `memdex bench CASES.tsv --dir YOUR/MEMORY/DIR`
 (`--tune "w=4,3,1 wc=1 focus=1 chunk=4000,3000 per=2 stop=1" --limit 3 --snip 1200` = defaults).
 
@@ -235,8 +257,9 @@ left to the package manager and the command prints the `apt install` line. Uses 
 `curl` and `tar` (both ship with Windows 10+). Without `--version` it never downgrades.
 
 ### From source
-Needs Rust ≥ 1.89. No C code is compiled, but like most Rust projects the build uses the
-system linker (`cc`). On Ubuntu the apt `cargo` is too old; use rustup:
+Needs Rust ≥ 1.89. No C code is compiled into memdex, but like most Rust projects the build uses the
+system linker (`cc`). (`cargo test` / `cargo bench` also build the Criterion dev-dependency, which
+compiles one small C file through `cc`.) On Ubuntu the apt `cargo` is too old; use rustup:
 ```sh
 sudo apt install gcc curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # then open a new shell

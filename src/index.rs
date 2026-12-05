@@ -629,11 +629,13 @@ impl Index {
     }
 
     /// Locate a memory file by name (with or without `.md`), optionally scoped to a project.
+    /// Also takes the `project/file` form search results print (`home/build-cache`).
     pub fn find_file(&self, name: &str, project: Option<&str>) -> Result<PathBuf, String> {
-        if name.contains(['/', '\\']) || name.contains("..") {
-            return Err("file must be a bare name like `release-checklist`".into());
+        let (want, label) = split_note_ref(name);
+        let project = project.or(label);
+        if want.is_empty() || want.contains(['/', '\\']) || want.contains("..") {
+            return Err("file must be a note name like `release-checklist` (or `project/release-checklist`)".into());
         }
-        let want = name.strip_suffix(".md").unwrap_or(name);
         let mut found: Vec<&PathBuf> = self
             .paths
             .iter()
@@ -641,9 +643,23 @@ impl Index {
             .filter(|p| stem(p) == want)
             .filter(|p| project.is_none_or(|pr| self.label_of(p).contains(pr)))
             .collect();
+        // `home` is a substring of other labels too: an exact label match wins.
+        if let Some(pr) = project
+            && found.len() > 1
+            && found.iter().any(|p| self.label_of(p) == pr)
+        {
+            found.retain(|p| self.label_of(p) == pr);
+        }
         found.sort();
         match found.len() {
-            0 => Err(format!("no memory file named `{want}`")),
+            0 => {
+                let like = self.similar_names(want, 5);
+                Err(if like.is_empty() {
+                    format!("no memory file named `{want}`; use `search` to find it")
+                } else {
+                    format!("no memory file named `{want}`; did you mean: {}?", like.join(", "))
+                })
+            }
             1 => Ok(found[0].clone()),
             _ => Err(format!(
                 "`{want}` exists in several projects ({}); pass `project`",
@@ -651,6 +667,70 @@ impl Index {
             )),
         }
     }
+
+    /// Up to `n` note names resembling `name`, best first, as `project/name`: names that
+    /// contain it (or that it contains) rank above names sharing a word with it.
+    pub fn similar_names(&self, name: &str, n: usize) -> Vec<String> {
+        let want = name.to_ascii_lowercase();
+        let words: Vec<&str> = want.split(['-', '_', ' ']).filter(|w| w.len() >= 3).collect();
+        let mut scored: Vec<(usize, String)> = self
+            .paths
+            .iter()
+            .filter_map(|note| {
+                let s = stem(&note.path);
+                let l = s.to_ascii_lowercase();
+                if l == want {
+                    return None;
+                }
+                let contains = l.contains(&want) || (l.len() >= 3 && want.contains(&l));
+                let shared = l
+                    .split(['-', '_'])
+                    .filter(|w| w.len() >= 3 && words.contains(w))
+                    .count();
+                let score = usize::from(contains) * 100 + shared;
+                (score > 0).then(|| (score, format!("{}/{s}", self.label_of(&note.path))))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.dedup_by(|a, b| a.1 == b.1);
+        scored.into_iter().take(n).map(|(_, s)| s).collect()
+    }
+
+    /// The note name a `remember` topic should write to. Agents often pass a note the
+    /// way search shows it (`shared/build-cache`) or prefix it with a project label
+    /// (`projects-webshop-build-cache`); both would create a duplicate of an existing note.
+    /// A `label/` prefix is always dropped; a `label-` prefix only when what is left
+    /// names an existing note (so `home-assistant` stays as it is).
+    pub fn resolve_topic(&self, topic: &str) -> String {
+        let (name, _) = split_note_ref(topic.trim());
+        let Some(slug) = crate::remember::slugify(name) else {
+            return topic.to_string();
+        };
+        let exists = |s: &str| self.paths.iter().any(|n| stem(&n.path).eq_ignore_ascii_case(s));
+        if exists(&slug) {
+            return slug;
+        }
+        // Claude Code labels are `projects-<dir>`, so a bare `projects-` prefix counts too.
+        let prefixes = self.dirs.iter().map(|(_, l)| l.as_str()).chain(["projects"]);
+        for p in prefixes {
+            if let Some(rest) = slug.strip_prefix(p).and_then(|r| r.strip_prefix('-'))
+                && exists(rest)
+            {
+                return rest.to_string();
+            }
+        }
+        slug
+    }
+}
+
+/// `project/name.md` → (`name`, Some(`project`)); a bare `name` → (`name`, None).
+fn split_note_ref(r: &str) -> (&str, Option<&str>) {
+    let (label, name) = match r.rsplit_once('/') {
+        Some((l, n)) => (Some(l.trim()).filter(|l| !l.is_empty()), n),
+        None => (None, r),
+    };
+    let name = name.trim();
+    (name.strip_suffix(".md").unwrap_or(name), label)
 }
 
 /// Texts embedded for one section: note name + heading as context, then the body
@@ -1214,6 +1294,56 @@ mod tests {
         assert!(s.chars().count() <= 210);
         // Short bodies come back untouched.
         assert_eq!(focus_snippet("short", "x", 200), "short");
+    }
+
+    /// Agents address notes the way search prints them (`label/name`), and pass project
+    /// labels as `remember` topics; both must land on the existing note, not a new one.
+    #[test]
+    fn note_refs_and_topics_resolve_to_existing_notes() {
+        let root = std::env::temp_dir().join(format!("memdex-refs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("build-cache.md"), "keyed on the lockfile\n").unwrap();
+        fs::write(b.join("build-cache.md"), "other copy\n").unwrap();
+        fs::write(a.join("db-migrations.md"), "run them in order\n").unwrap();
+        let idx = Index::new(
+            vec![(a.clone(), "home".into()), (b.clone(), "projects-home-lab".into())],
+            vec![],
+        )
+        .unwrap();
+
+        // `label/name` and `name.md` are accepted; an exact label beats a substring one.
+        assert_eq!(
+            idx.find_file("home/build-cache", None).unwrap(),
+            a.join("build-cache.md")
+        );
+        assert_eq!(
+            idx.find_file("build-cache.md", Some("home")).unwrap(),
+            a.join("build-cache.md")
+        );
+        assert!(
+            idx.find_file("build-cache", None)
+                .unwrap_err()
+                .contains("several projects")
+        );
+        assert!(idx.find_file("../etc/passwd", None).is_err());
+        // A near miss names the candidates.
+        let e = idx.find_file("migrations", None).unwrap_err();
+        assert!(e.contains("did you mean: home/db-migrations"), "{e}");
+
+        assert_eq!(idx.resolve_topic("home/db-migrations"), "db-migrations");
+        assert_eq!(idx.resolve_topic("projects-db-migrations"), "db-migrations");
+        assert_eq!(idx.resolve_topic("projects-home-lab-build-cache"), "build-cache");
+        assert_eq!(idx.resolve_topic("Build Cache"), "build-cache");
+        // A label-looking prefix stays when the rest is not an existing note.
+        assert_eq!(idx.resolve_topic("home-assistant"), "home-assistant");
+        assert_eq!(
+            idx.similar_names("cache-tuning", 3),
+            ["home/build-cache", "projects-home-lab/build-cache"]
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
