@@ -181,7 +181,8 @@ fn today() -> String {
         .unwrap_or_else(utc_date)
 }
 
-fn is_date(s: &str) -> bool {
+/// Whether `s` is a `YYYY-MM-DD` date.
+pub(crate) fn is_date(s: &str) -> bool {
     s.len() == 10
         && s.bytes().enumerate().all(|(i, b)| {
             if i == 4 || i == 7 {
@@ -192,9 +193,14 @@ fn is_date(s: &str) -> bool {
         })
 }
 
-/// UTC date from the system clock (civil-from-days, H. Hinnant).
+/// UTC date from the system clock.
 fn utc_date() -> String {
-    let secs = std::time::SystemTime::now()
+    date_of(std::time::SystemTime::now())
+}
+
+/// The UTC date of `t` as YYYY-MM-DD (civil-from-days, H. Hinnant).
+pub(crate) fn date_of(t: std::time::SystemTime) -> String {
+    let secs = t
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);

@@ -28,8 +28,14 @@ use std::time::Instant;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Per-hit snippet budget (query-focused lines); the full section is one `read {id}` away.
 /// 3 hits x 1200 chars delivered the answer in 81% of held-out questions vs 60% for 6 x 500,
-/// at the same ~2.8k chars of output.
-const SNIPPET_CHARS: usize = 1200;
+/// at the same ~2.8k chars of output. Since 0.7.2 the top hit gets `TOP_SNIPPET_X` times
+/// this: 2500 + 1000 + 1000 (with each note's description) delivers the answer in 77% of the
+/// tuning questions vs 68% for 3 x 1200, for ~13% more output.
+const SNIPPET_CHARS: usize = 1000;
+/// The top hit's snippet budget, as a multiple of the others'.
+const TOP_SNIPPET_X: f64 = 2.5;
+/// Cap on the note description shown under a hit.
+const ABOUT_CHARS: usize = 300;
 const DEFAULT_LIMIT: u64 = 3;
 /// Cap for whole-file reads, so one call can't flood the context.
 const READ_CAP: usize = 24_000;
@@ -54,13 +60,32 @@ pub fn format_hits_n(idx: &Index, hits: &[Hit], full: bool, snip: usize, query: 
         return "No matches. Try fewer or different key words (service, host, error text).".into();
     }
     let mut out = String::new();
-    for h in hits {
+    for (rank, h) in hits.iter().enumerate() {
+        // The top hit is usually the answer's note: show more of it.
+        let snip = if rank == 0 {
+            (snip as f64 * TOP_SNIPPET_X) as usize
+        } else {
+            snip
+        };
         let heading = if h.heading.is_empty() {
             String::new()
         } else {
             format!(" › {}", h.heading)
         };
-        out.push_str(&format!("[{}] {}/{}{}\n", h.id, h.project, h.file, heading));
+        let updated = idx.updated(h).map(|d| format!(" (updated {d})")).unwrap_or_default();
+        out.push_str(&format!("[{}] {}/{}{}{}\n", h.id, h.project, h.file, heading, updated));
+        // The note's description often holds its gist (or the answer) while the hit is
+        // another section; skip it when the note's summary is a result of its own.
+        if let Some(sum) = idx.summary_of(h)
+            && !hits
+                .iter()
+                .any(|o| o.file == h.file && o.project == h.project && o.heading == "(summary)")
+        {
+            let about = sum.split_once(": ").map_or(sum, |(_, d)| d).trim();
+            if !about.is_empty() {
+                out.push_str(&format!("about: {}\n", truncate(about, ABOUT_CHARS)));
+            }
+        }
         let body = match (full, query) {
             (true, _) => h.body.clone(),
             (false, Some(q)) => idx.snippet(&h.body, q, snip),
@@ -116,7 +141,7 @@ impl Server {
         let mut tools = vec![
             json!({
                 "name": "search",
-                "description": "Search the memory notes. Returns the best-matching notes as `[id] project/file › heading` plus the lines that match your query (up to 1200 chars each). Use key nouns: service, host, port, error text. Exact identifiers (IPs, hostnames) work too. A trailing `weak match:` line means the results explain little of your query: do not settle for them, search again with different words.",
+                "description": "Search the memory notes. Returns the best-matching notes as `[id] project/file › heading` plus a one-line `about:` description of the note and the lines that match your query (up to 2500 chars for the top hit, 1000 for the others). Use key nouns: service, host, port, error text. Exact identifiers (IPs, hostnames) work too. A trailing `weak match:` line means the results explain little of your query: do not settle for them, search again with different words.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

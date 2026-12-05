@@ -26,7 +26,7 @@ note per result list. Snippets are query-focused: the lines with the most query 
 ## Tools
 | Tool | |
 |---|---|
-| `search {query, limit?, project?, full?, source?}` | top 3 notes as `[id] project/file › heading` + the lines matching the query (≤1200 chars each) |
+| `search {query, limit?, project?, full?, source?}` | top 3 notes as `[id] project/file › heading (updated date)`, the note's one-line `about:` description, and the lines matching the query (≤2500 chars for the top hit, ≤1000 for the others; among equally matching lines, the newest dated bullets) |
 | `read {id}` / `read {file, section?, project?}` | one section, a note, or just the parts mentioning `section` |
 | `stats {}` | what is indexed: notes per project, transcript files on disk vs read, exchanges, version |
 | `remember {topic, fact, keywords?, description?, type?}` | append a dated, agent-tagged bullet to `~/memory/<topic>.md` (only when the agent has a write dir); `keywords` are merged into the note's frontmatter |
@@ -117,7 +117,14 @@ Final, on the untouched 43 questions:
 | v0.2 defaults (6 × 500 chars, section chunks) | 74% | 91% | 0.80 | 60% | 2.8k chars |
 | v0.6 (3 × 1200 focused, note chunks, ctx column) | 72% | 91% | 0.81 | 81% | 2.8k chars |
 | **v0.7** + `keywords:` on each note | **77%** | **93%** | **0.85** | **84%** | 2.8k chars |
+| v0.7.2 (2500 + 1000 + 1000 focused, `about:` line) | 77% | 93% | 0.85 | 84% | 3.1k chars |
 | grep baseline | 40% | 58% | 0.51 | – | – |
+
+0.7.2 targets answers that the right note holds but the snippet left out (27 of 168 found
+answers across the three held-out sets): 6 were in the note's description, the rest were in
+lines the 1200-char snippet cut. Showing the description and giving the top hit 2.5× the budget
+was chosen on the tuning questions (answer delivery 68% → 77%) and raised two other held-out sets
+(67 → 73%, 76 → 80%); the final 43 stayed at 84%. Ranking is unchanged.
 
 Remaining misses are vocabulary gaps (e.g. "make the build faster" vs a note that only says
 "CI cache"). Keywords (0.7) close some of them: written from each note's text alone, they
@@ -155,7 +162,7 @@ cargo bench --bench notes -- 'notes/rank'              # one group
 On the 8-core desktop: a `search` call at 200 notes is ~265 µs, of which ~230 µs is the refresh
 (listing directories and stat-ing every note so results are never stale) and ~30 µs is ranking.
 Run your own: `memdex bench CASES.tsv --dir YOUR/MEMORY/DIR`
-(`--tune "w=4,3,1 wc=1 focus=1 chunk=4000,3000 per=2 stop=1" --limit 3 --snip 1200` = defaults).
+(`--tune "w=4,3,1 wc=1 focus=1 chunk=4000,3000 per=2 stop=1" --limit 3 --snip 1000` = defaults; the top hit gets 2.5× `--snip`).
 
 ## Pure-Rust index (0.5)
 SQLite FTS5 was replaced by `src/fts.rs` + `src/porter.rs` after three checks against the SQLite

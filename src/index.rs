@@ -599,6 +599,35 @@ impl Index {
         })
     }
 
+    /// When a note hit was last updated: the newest dated bullet in its section
+    /// (`- 2026-11-09 (agent): …`, as `remember` writes them), else the note file's
+    /// modification date (UTC). `None` for transcript hits, which carry their own date.
+    pub fn updated(&self, h: &Hit) -> Option<String> {
+        if h.id >= crate::transcripts::ID_BASE {
+            return None;
+        }
+        if let Some(d) = h.body.lines().filter_map(bullet_date).max() {
+            return Some(d.to_string());
+        }
+        self.paths
+            .iter()
+            .find(|n| self.dirs[n.dir].1 == h.project && n.path.file_stem().is_some_and(|s| *s == *h.file))
+            .map(|n| crate::remember::date_of(n.mtime))
+    }
+
+    /// The `name: description` summary of the note a hit's section belongs to (its
+    /// `(summary)` section, indexed just before the note's other sections).
+    pub fn summary_of(&self, h: &Hit) -> Option<&str> {
+        if h.id >= crate::transcripts::ID_BASE || h.heading == "(summary)" {
+            return None;
+        }
+        (1..h.id)
+            .rev()
+            .map_while(|id| self.fts.get(id).filter(|d| d.file == h.file && d.project == h.project))
+            .find(|d| d.heading == "(summary)")
+            .map(|d| d.body.as_str())
+    }
+
     /// What an agent sees for one hit: query-focused lines when `focus` is on
     /// (word matches first, then — with `sfocus` — embedding similarity).
     pub fn snippet(&self, body: &str, query: &str, budget: usize) -> String {
@@ -821,6 +850,14 @@ fn threads_for(n: usize) -> usize {
     cpus.clamp(1, MAX_THREADS)
 }
 
+/// The date a dated bullet starts with (`- 2026-11-09 (agent): …`, `* 2026-11-09: …`).
+fn bullet_date(line: &str) -> Option<&str> {
+    let rest = line.trim_start();
+    let rest = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* "))?;
+    let d = rest.get(..10)?;
+    crate::remember::is_date(d).then_some(d)
+}
+
 fn stem(p: &Path) -> String {
     p.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -920,9 +957,21 @@ pub fn focus_snippet_with(body: &str, query: &str, budget: usize, sim: &dyn Fn(&
         let low = l.to_lowercase();
         stems.iter().filter(|s| low.contains(s.as_str())).count()
     };
+    // Each line's rank, computed once (sorting would otherwise lowercase a line per
+    // comparison). Among lines that match equally well, newer dated bullets first: a note
+    // that has been appended to over time keeps its current state at the bottom.
+    let keys: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            (
+                std::cmp::Reverse(score(l)),
+                std::cmp::Reverse(bullet_date(l)),
+                std::cmp::Reverse((sim(l) * 1e6) as i64),
+            )
+        })
+        .collect();
     let mut order: Vec<usize> = (0..lines.len()).collect();
-    let sims: Vec<i64> = lines.iter().map(|l| (sim(l) * 1e6) as i64).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(score(lines[i])), std::cmp::Reverse(sims[i]), i));
+    order.sort_by_key(|&i| (keys[i], i));
     let mut keep = vec![false; lines.len()];
     let mut used = 0;
     for &i in &order {
@@ -1294,6 +1343,80 @@ mod tests {
         assert!(s.chars().count() <= 210);
         // Short bodies come back untouched.
         assert_eq!(focus_snippet("short", "x", 200), "short");
+    }
+
+    /// When lines match the query equally, the newest dated bullet wins: an appended-to
+    /// note's current state is its last bullet, not its first.
+    #[test]
+    fn focus_snippet_prefers_newer_bullets_on_ties() {
+        let pad = "x".repeat(60);
+        let body = format!(
+            "- 2026-01-05 (bot): staging db is on the primary {pad}\n\
+             - 2026-03-02 (bot): staging db moved to host-b {pad}\n\
+             - 2026-02-01 (bot): staging db backups nightly {pad}\n"
+        );
+        let s = focus_snippet(&body, "staging db", 110);
+        assert!(s.contains("host-b"), "{s}");
+        assert!(!s.contains("primary"), "{s}");
+        // More query words still beat recency.
+        let s = focus_snippet(&body, "staging db primary", 110);
+        assert!(s.contains("primary"), "{s}");
+    }
+
+    #[test]
+    fn bullet_dates() {
+        assert_eq!(bullet_date("- 2026-11-09 (claude): x"), Some("2026-11-09"));
+        assert_eq!(bullet_date("  * 2026-11-09: x"), Some("2026-11-09"));
+        assert_eq!(bullet_date("- 2026-11-0"), None);
+        assert_eq!(bullet_date("2026-11-09: not a bullet"), None);
+        assert_eq!(bullet_date("- deployed 2026-11-09"), None);
+    }
+
+    /// Every section of a note can show the note's description, found via its summary.
+    #[test]
+    fn sections_find_their_note_summary() {
+        let root = std::env::temp_dir().join(format!("memdex-summary-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("ci-runner.md"),
+            "---\nname: ci-runner\ndescription: leaks sockets, fixed with LimitNOFILE\n---\n\n# Diagnosis\nspins at 600% cpu\n\n# Other\nunrelated words\n",
+        )
+        .unwrap();
+        fs::write(root.join("bare.md"), "spins without frontmatter\n").unwrap();
+        let mut idx = Index::new(vec![(root.clone(), "home".into())], vec![]).unwrap();
+        let hits = idx.search_in("spins cpu", 3, None, Source::Notes).unwrap();
+        let diag = hits.iter().find(|h| h.heading == "Diagnosis").unwrap();
+        assert_eq!(
+            idx.summary_of(diag),
+            Some("ci-runner: leaks sockets, fixed with LimitNOFILE")
+        );
+        let bare = hits.iter().find(|h| h.file == "bare").unwrap();
+        assert_eq!(idx.summary_of(bare), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A hit's header date: its newest dated bullet, else the note file's mtime date.
+    #[test]
+    fn hit_updated_date() {
+        let root = std::env::temp_dir().join(format!("memdex-updated-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("dated.md"),
+            "- 2026-01-05 (bot): old\n- 2026-03-02 (bot): new\n- 2026-02-01 (bot): mid\n",
+        )
+        .unwrap();
+        fs::write(root.join("plain.md"), "no timestamps here\n").unwrap();
+        let mut idx = Index::new(vec![(root.clone(), "home".into())], vec![]).unwrap();
+        let date = |idx: &mut Index, q: &str| {
+            let hits = idx.search_in(q, 1, None, Source::Notes).unwrap();
+            idx.updated(&hits[0])
+        };
+        assert_eq!(date(&mut idx, "old new mid").as_deref(), Some("2026-03-02"));
+        let mtime = fs::metadata(root.join("plain.md")).unwrap().modified().unwrap();
+        assert_eq!(date(&mut idx, "timestamps"), Some(crate::remember::date_of(mtime)));
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Agents address notes the way search prints them (`label/name`), and pass project
