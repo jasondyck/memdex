@@ -83,6 +83,11 @@ pub fn claude_label(memory_dir: &Path) -> String {
 /// Where `memdex tokens` looks for a model when none is given. Embeddings are OPT-IN
 /// (`model DIR` / `--model DIR`): on the 2026-11-02 benchmarks they did not beat
 /// BM25 on independent questions, and cost 18–130 MB of RAM.
+/// Where `remember` keeps previous versions of notes it changes outside the vault.
+pub fn backups_dir() -> PathBuf {
+    home().join(".local/state/memdex/backups")
+}
+
 pub fn default_model() -> Option<PathBuf> {
     let d = home().join(".local/share/memdex/models").join(DEFAULT_MODEL);
     d.join("model.safetensors").exists().then_some(d)

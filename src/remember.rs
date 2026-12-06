@@ -239,8 +239,11 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Append `fact` to note `topic` in `vault`, creating the note if needed.
-/// Returns a short confirmation for the calling agent.
+/// Append one fact to the vault note for `topic`, creating it when needed. See
+/// [`remember_at`] for appending to an existing note outside the vault.
+///
+/// # Errors
+/// An empty, oversized or credential-looking fact, a bad topic or type, or an I/O error.
 pub fn remember(
     vault: &Path,
     agent: &str,
@@ -250,6 +253,64 @@ pub fn remember(
     kind: Option<&str>,
     keywords: Option<&str>,
 ) -> Result<String, String> {
+    let target = Target {
+        vault,
+        into: None,
+        backups: vault,
+    };
+    remember_at(
+        &target,
+        agent,
+        &Fact {
+            topic,
+            fact,
+            description,
+            kind,
+            keywords,
+        },
+    )
+}
+
+/// One fact to remember, as an agent passes it.
+pub struct Fact<'a> {
+    pub topic: &'a str,
+    pub fact: &'a str,
+    /// The note's description, used only when the note is created.
+    pub description: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub keywords: Option<&'a str>,
+}
+
+/// Where a fact goes.
+pub struct Target<'a> {
+    /// The `remember` vault: its lock serializes every write, and notes in it are committed.
+    pub vault: &'a Path,
+    /// An existing note outside the vault to append to instead (e.g. Claude Code's own
+    /// memory note on the same topic), so a topic never gets a second note in the vault.
+    pub into: Option<&'a Path>,
+    /// Where the previous version of an `into` note is saved before it is changed, since
+    /// those directories have no git history.
+    pub backups: &'a Path,
+}
+
+/// How many previous versions of a note outside the vault are kept.
+const BACKUPS_PER_NOTE: usize = 10;
+
+/// Append one fact: to `target.into` when given (it must exist), else to the vault note for
+/// the topic, creating it when needed.
+///
+/// # Errors
+/// An empty, oversized or credential-looking fact, a bad topic or type, a missing `into`
+/// note, or an I/O error.
+pub fn remember_at(target: &Target, agent: &str, f: &Fact) -> Result<String, String> {
+    let Fact {
+        topic,
+        fact,
+        description,
+        kind,
+        keywords,
+    } = *f;
+    let vault = target.vault;
     let fact = fact.trim();
     if fact.is_empty() {
         return Err("`fact` is empty".into());
@@ -274,7 +335,13 @@ pub fn remember(
     let lock = File::create(vault.join(".memdex.lock")).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
 
-    let path = vault.join(format!("{stem}.md"));
+    let path = match target.into {
+        Some(p) if p.is_file() => p.to_path_buf(),
+        Some(p) => return Err(format!("{} does not exist", p.display())),
+        None => vault.join(format!("{stem}.md")),
+    };
+    let dir = path.parent().unwrap_or(vault);
+    let in_vault = dir == vault;
     let date = today();
     let fact = strip_date(fact, &date);
     // Continuation lines are indented so the fact stays one markdown bullet.
@@ -284,6 +351,7 @@ pub fn remember(
     );
     let created = !path.exists();
     let kw = keywords.and_then(keywords_line);
+    let mut saved = None;
     let text = if created {
         let desc = one_line(description.unwrap_or(fact));
         let desc: String = desc.chars().take(150).collect();
@@ -296,10 +364,17 @@ pub fn remember(
         )
     } else {
         let t = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        if !in_vault {
+            saved = Some(backup(&path, &t, target.backups)?);
+        }
+        let note = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(stem.clone());
         // Keep the aliases in the frontmatter (where the indexer reads them), unioned with
         // whatever the note already carries.
         let mut t = match keywords {
-            Some(k) => merge_keywords(&t, &stem, k),
+            Some(k) => merge_keywords(&t, &note, k),
             None => t,
         };
         if !t.ends_with('\n') {
@@ -308,20 +383,77 @@ pub fn remember(
         t.push_str(&bullet);
         t
     };
-    let tmp = vault.join(format!(".{stem}.md.tmp"));
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.tmp"));
     {
         let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
         f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    commit(vault, &stem, agent, created);
+    if in_vault {
+        commit(vault, &stem, agent, created);
+    }
     drop(lock);
-    Ok(format!(
-        "{} `{stem}` ({}).",
+    let note = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(stem);
+    let mut msg = format!(
+        "{} `{note}` ({}).",
         if created { "Created" } else { "Added to" },
         path.display()
-    ))
+    );
+    if let Some(b) = saved {
+        msg.push_str(&format!(" Previous version saved to {}.", b.display()));
+    }
+    Ok(msg)
+}
+
+/// Save `text` (the current version of `note`) under `root`, keeping the newest
+/// `BACKUPS_PER_NOTE` versions of that note. Returns the backup's path.
+fn backup(note: &Path, text: &str, root: &Path) -> Result<std::path::PathBuf, String> {
+    // `<dir>__<stem>`: the note's directory name keeps notes of the same name apart.
+    let dir_name = note
+        .parent()
+        .map(|d| {
+            // Claude Code memory dirs are `<project>/memory`: use the project's name.
+            let d = if d.file_name().is_some_and(|n| n == "memory") {
+                d.parent().unwrap_or(d)
+            } else {
+                d
+            };
+            d.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let stem = note
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let prefix = format!("{dir_name}__{stem}.");
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = root.join(format!("{prefix}{nanos:024}.md"));
+    fs::write(&path, text).map_err(|e| e.to_string())?;
+    let mut old: Vec<std::path::PathBuf> = fs::read_dir(root)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
+        .collect();
+    // Zero-padded timestamps sort oldest first.
+    old.sort();
+    for p in old.iter().take(old.len().saturating_sub(BACKUPS_PER_NOTE)) {
+        let _ = fs::remove_file(p);
+    }
+    Ok(path)
 }
 
 /// Rewrite notes in the vault: under the vault lock, each file is re-read and passed to
@@ -406,6 +538,67 @@ fn commit_files(vault: &Path, files: &[String], agent: &str, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remember_appends_to_a_note_outside_the_vault_with_backups() {
+        let root = std::env::temp_dir().join(format!("memdex-into-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (vault, other, backups) = (root.join("vault"), root.join("proj/memory"), root.join("bk"));
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let note = other.join("build-cache.md");
+        let orig = "---\nname: build-cache\ndescription: CI cache\n---\n\nKeyed on the lockfile.\n";
+        fs::write(&note, orig).unwrap();
+        let target = Target {
+            vault: &vault,
+            into: Some(&note),
+            backups: &backups,
+        };
+        fn f(fact: &str) -> Fact<'_> {
+            Fact {
+                topic: "build-cache",
+                fact,
+                description: None,
+                kind: None,
+                keywords: Some("ci cache"),
+            }
+        }
+        let msg = remember_at(&target, "bot", &f("cleared after the toolchain bump")).unwrap();
+        assert!(msg.starts_with("Added to `build-cache`"), "{msg}");
+        assert!(msg.contains("Previous version saved to"), "{msg}");
+        let t = fs::read_to_string(&note).unwrap();
+        assert!(
+            t.contains("keywords: ci cache\n") && t.ends_with("(bot): cleared after the toolchain bump\n"),
+            "{t}"
+        );
+        // No twin in the vault, and the backup is the version before the write.
+        assert!(!vault.join("build-cache.md").exists());
+        let saved: Vec<_> = fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(saved.len(), 1);
+        assert!(
+            saved[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("proj__build-cache.")
+        );
+        assert_eq!(fs::read_to_string(&saved[0]).unwrap(), orig);
+        // Only the newest versions are kept.
+        for i in 0..BACKUPS_PER_NOTE + 3 {
+            remember_at(&target, "bot", &f(&format!("fact number {i}"))).unwrap();
+        }
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), BACKUPS_PER_NOTE);
+        // A note that is gone is an error, not a silent new file.
+        let gone = other.join("gone.md");
+        let t2 = Target {
+            vault: &vault,
+            into: Some(&gone),
+            backups: &backups,
+        };
+        assert!(remember_at(&t2, "bot", &f("x")).is_err());
+        assert!(!gone.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn rewrite_lines_changes_only_fixed_lines() {

@@ -760,6 +760,23 @@ impl Index {
     }
 }
 
+impl Index {
+    /// The existing note outside `vault` that a `remember` on `stem` should append to: when
+    /// the vault has no `stem` note and exactly one other indexed note has that name (e.g.
+    /// Claude Code's own memory note on the topic). `None`: write to the vault as usual.
+    pub fn note_outside_vault(&self, stem: &str, vault: &Path) -> Option<PathBuf> {
+        let named = |n: &&Note| self::stem(&n.path).eq_ignore_ascii_case(stem);
+        if self.paths.iter().filter(named).any(|n| n.path.parent() == Some(vault)) {
+            return None;
+        }
+        let mut found = self.paths.iter().filter(named);
+        match (found.next(), found.next()) {
+            (Some(n), None) => Some(n.path.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// `project/name.md` → (`name`, Some(`project`)); a bare `name` → (`name`, None).
 fn split_note_ref(r: &str) -> (&str, Option<&str>) {
     let (label, name) = match r.rsplit_once('/') {
@@ -1486,6 +1503,44 @@ mod tests {
         assert_eq!(date(&mut idx, "old new mid").as_deref(), Some("2026-03-02"));
         let mtime = fs::metadata(root.join("plain.md")).unwrap().modified().unwrap();
         assert_eq!(date(&mut idx, "timestamps"), Some(crate::remember::date_of(mtime)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `remember` on a topic whose only note is outside the vault appends to that note.
+    #[test]
+    fn remember_target_outside_the_vault() {
+        let root = std::env::temp_dir().join(format!("memdex-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (vault, a, b) = (root.join("vault"), root.join("a"), root.join("b"));
+        for d in [&vault, &a, &b] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(a.join("only-here.md"), "x\n").unwrap();
+        fs::write(a.join("both.md"), "x\n").unwrap();
+        fs::write(vault.join("both.md"), "x\n").unwrap();
+        fs::write(a.join("twice.md"), "x\n").unwrap();
+        fs::write(b.join("twice.md"), "x\n").unwrap();
+        let dirs = vec![
+            (vault.clone(), "shared".into()),
+            (a.clone(), "a".into()),
+            (b.clone(), "b".into()),
+        ];
+        let idx = Index::new(dirs, vec![]).unwrap();
+        assert_eq!(
+            idx.note_outside_vault("only-here", &vault),
+            Some(a.join("only-here.md"))
+        );
+        assert_eq!(
+            idx.note_outside_vault("Only-Here", &vault),
+            Some(a.join("only-here.md"))
+        );
+        assert_eq!(idx.note_outside_vault("both", &vault), None, "the vault note wins");
+        assert_eq!(
+            idx.note_outside_vault("twice", &vault),
+            None,
+            "ambiguous: use the vault"
+        );
+        assert_eq!(idx.note_outside_vault("new-topic", &vault), None);
         let _ = fs::remove_dir_all(&root);
     }
 

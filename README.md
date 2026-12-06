@@ -29,7 +29,7 @@ note per result list. Snippets are query-focused: the lines with the most query 
 | `search {query, limit?, project?, full?, source?}` | top 3 notes as `[id] project/file › heading (updated date)`, the note's one-line `about:` description, and the lines matching the query (≤2500 chars for the top hit, ≤1000 for the others; among equally matching lines, the newest dated bullets) |
 | `read {id}` / `read {file, section?, project?}` | one section, a note, or just the parts mentioning `section` |
 | `stats {}` | what is indexed: notes per project, transcript files on disk vs read, exchanges, version |
-| `remember {topic, fact, keywords?, description?, type?}` | append a dated, agent-tagged bullet to `~/memory/<topic>.md` (only when the agent has a write dir); `keywords` are merged into the note's frontmatter |
+| `remember {topic, fact, keywords?, description?, type?}` | append a dated, agent-tagged bullet to `~/memory/<topic>.md` (only when the agent has a write dir), or to the topic's existing note elsewhere (see below); `keywords` are merged into the note's frontmatter |
 
 `remember` refuses credential-looking text (known token prefixes, `password=`/`?token=` values,
 PEM blocks, long mixed-case random strings, "password is …") and facts over 2000 chars.
@@ -39,6 +39,10 @@ PEM blocks, long mixed-case random strings, "password is …") and facts over 20
 `remember` writes to the existing note when the topic is given as `label/name` or with a project-label
 prefix (`projects-webshop-build-cache`), instead of creating a duplicate; a new note's reply
 names existing notes with similar names; a fact starting with today's date doesn't repeat it.
+When the vault has no note for the topic but exactly one other indexed note has that name (say,
+Claude Code's own memory note `memdex.md`), the fact is appended to that note instead of starting a
+second one in the vault. Those directories have no git history, so the note's previous version is
+saved first to `~/.local/state/memdex/backups/` (the last 10 per note).
 (From real sessions: 4 of 17 `read` calls failed on argument names, and 3 of 31 vault notes were
 such duplicates.)
 

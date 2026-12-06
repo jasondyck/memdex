@@ -176,7 +176,7 @@ impl Server {
         if self.cfg.write_dir.is_some() {
             tools.push(json!({
                 "name": "remember",
-                "description": "Save ONE durable fact to shared memory (visible to all agents). Appends a dated bullet to the topic's note, creating it if new. Refuses anything that looks like a credential. Pass `keywords`: 3-8 search aliases (category, synonyms, symptoms, the words someone would ask with) — they are what makes the note findable when the question uses different vocabulary than the note.",
+                "description": "Save ONE durable fact to shared memory (visible to all agents). Appends a dated bullet to the topic's note (an existing note of that name anywhere, else one in the shared vault, created if new). Refuses anything that looks like a credential. Pass `keywords`: 3-8 search aliases (category, synonyms, symptoms, the words someone would ask with) — they are what makes the note findable when the question uses different vocabulary than the note.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -254,15 +254,21 @@ impl Server {
                 let asked = s("topic").ok_or("`topic` is required")?;
                 self.index.refresh().map_err(|e| e.to_string())?;
                 let topic = self.index.resolve_topic(asked);
-                let mut msg = remember::remember(
-                    &vault,
-                    &self.cfg.agent,
-                    &topic,
-                    s("fact").ok_or("`fact` is required")?,
-                    s("description"),
-                    s("type"),
-                    s("keywords"),
-                )?;
+                let into = self.index.note_outside_vault(&topic, &vault);
+                let backups = config::backups_dir();
+                let target = remember::Target {
+                    vault: &vault,
+                    into: into.as_deref(),
+                    backups: &backups,
+                };
+                let fact = remember::Fact {
+                    topic: &topic,
+                    fact: s("fact").ok_or("`fact` is required")?,
+                    description: s("description"),
+                    kind: s("type"),
+                    keywords: s("keywords"),
+                };
+                let mut msg = remember::remember_at(&target, &self.cfg.agent, &fact)?;
                 // Make the new fact searchable immediately.
                 self.index.refresh().map_err(|e| e.to_string())?;
                 if remember::slugify(asked).as_deref() != Some(topic.as_str()) {
@@ -657,15 +663,21 @@ fn main() {
                 .clone()
                 .unwrap_or_else(|| die("read-only: no write dir"));
             let topic = srv.index.resolve_topic(topic);
-            match remember::remember(
-                &vault,
-                &srv.cfg.agent,
-                &topic,
+            let into = srv.index.note_outside_vault(&topic, &vault);
+            let backups = config::backups_dir();
+            let target = remember::Target {
+                vault: &vault,
+                into: into.as_deref(),
+                backups: &backups,
+            };
+            let f = remember::Fact {
+                topic: &topic,
                 fact,
-                None,
-                flag("--type"),
-                flag("--keywords"),
-            ) {
+                description: None,
+                kind: flag("--type"),
+                keywords: flag("--keywords"),
+            };
+            match remember::remember_at(&target, &srv.cfg.agent, &f) {
                 Ok(m) => println!("{m}"),
                 Err(e) => die(e),
             }
